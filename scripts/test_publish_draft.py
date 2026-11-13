@@ -72,18 +72,17 @@ class DraftReleaseTests(unittest.TestCase):
         self.assertTrue(any(method == 'POST' and path == '/releases' for method, path, _ in github.mutations))
         self.assertFalse(any(method == 'DELETE' for method, _, _ in github.mutations))
 
-    def test_published_rebuild_replaces_assets_without_unpublishing(self):
+    def test_published_rebuild_fails_before_any_mutation(self):
         github = FakeGitHub(draft=False)
         with tempfile.TemporaryDirectory() as root:
             package = Path(root) / 'app.zip'
             package.write_bytes(b'rebuilt package')
             files = release.collect_artifacts(Path(root), ['app.zip'])
-            current, uploaded = release.publish(github, '0.0.1', SHA, files)
-        self.assertFalse(current['draft'])
-        self.assertEqual(current['id'], 1)
-        self.assertEqual({a['name'] for a in github.assets}, {'app.zip', 'SHA256SUMS.txt'})
-        self.assertEqual(len(uploaded), 2)
-        self.assertIn(('PATCH', '/git/refs/tags/v0.0.1', {'sha': SHA, 'force': True}), github.mutations)
+            for ref in ['refs/heads/main', 'refs/tags/v0.0.1']:
+                with self.assertRaisesRegex(RuntimeError, 'immutable'):
+                    release.publish(github, '0.0.1', SHA, files, ref=ref)
+        self.assertEqual(github.mutations, [])
+        self.assertEqual(github.assets, [{'id': 2, 'name': 'stale-package.zip'}])
 
     def test_stale_build_cannot_replace_current_draft(self):
         github = FakeGitHub(sha='b' * 40)

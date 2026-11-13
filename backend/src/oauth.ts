@@ -1,7 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statfsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Fault } from './fault.js';
+import { Capacity, RateLimit, setting } from './limits.js';
 
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const secret = () => randomBytes(32).toString('base64url');
@@ -15,13 +17,28 @@ export function json(res: ServerResponse, status: number, body: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(body));
 }
+const bodies = new Capacity(8, 64 * 1024 * 1024);
 export async function body(req: IncomingMessage, limit = 65536) {
-  let s = '';
-  for await (const chunk of req) {
-    s += chunk;
-    if (Buffer.byteLength(s) > limit) throw new Error('invalid_request');
+  const declared = req.headers['content-length'];
+  if (declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) > limit))
+    throw new Fault('payload_too_large', 413);
+  const maximum = declared === undefined ? limit : Number(declared);
+  const release = bodies.take(maximum);
+  try {
+    // One bounded allocation also prevents millions of tiny chunks from retaining
+    // an unbounded array of Buffer wrappers.
+    const data = Buffer.allocUnsafe(maximum);
+    let bytes = 0;
+    for await (const value of req) {
+      const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
+      bytes += chunk.length;
+      if (bytes > maximum) throw new Fault('payload_too_large', 413);
+      chunk.copy(data, bytes - chunk.length);
+    }
+    return data.subarray(0, bytes).toString('utf8');
+  } finally {
+    release();
   }
-  return s;
 }
 function redirect(res: ServerResponse, url: string) {
   res.writeHead(303, { Location: url });
@@ -90,9 +107,13 @@ export class OAuth {
   private db: DatabaseSync;
   private pending = new Map<string, Pending>();
   private quota = new Map<string, { n: number; reset: number }>();
+  private invalid = new RateLimit(120);
+  private tokenLimit = setting('OAUTH_TOKEN_ROWS', 100000);
+  private familyLimit = setting('OAUTH_FAMILY_REFRESHES', 10000);
+  private lastPrune = 0;
   constructor(
     readonly origin: string,
-    path = '/data/oauth',
+    private path = '/data/oauth',
   ) {
     this.resource = origin;
     mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -103,6 +124,18 @@ export class OAuth {
       CREATE TABLE IF NOT EXISTS families(id TEXT PRIMARY KEY, revoked INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tokens(digest TEXT PRIMARY KEY, kind TEXT, client TEXT, family TEXT, scope TEXT, resource TEXT, expires INTEGER, used INTEGER DEFAULT 0);
       CREATE INDEX IF NOT EXISTS tokens_family ON tokens(family);`);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const columns = this.db.prepare('PRAGMA table_info(families)').all() as { name: string }[];
+      for (const column of ['issued', 'refresh_window', 'refresh_requests'])
+        if (!columns.some((c) => c.name === column))
+          this.db.exec(`ALTER TABLE families ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+      this.db.exec('CREATE INDEX IF NOT EXISTS tokens_expiry ON tokens(kind,expires); COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    this.prune();
     const native: Client = {
       client_id: 'nutrition-ios',
       client_name: 'Nutri',
@@ -115,6 +148,26 @@ export class OAuth {
         'INSERT INTO clients VALUES (?,?) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata',
       )
       .run(native.client_id, JSON.stringify(native));
+  }
+  private prune() {
+    if (Date.now() - this.lastPrune < 60000) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          "DELETE FROM tokens WHERE (kind='access' AND expires<=?) OR family IN (SELECT id FROM families WHERE revoked=1 OR expires<=?)",
+        )
+        .run(now(), now());
+      this.db.prepare('DELETE FROM families WHERE revoked=1 OR expires<=?').run(now());
+      this.db
+        .prepare("DELETE FROM codes WHERE CAST(json_extract(data,'$.expires') AS INTEGER)<=?")
+        .run(now());
+      this.db.exec('COMMIT');
+      this.lastPrune = Date.now();
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
   private limit(key: string, max: number, seconds: number) {
     const q = this.quota.get(key);
@@ -223,8 +276,21 @@ export class OAuth {
     // MCP clients request tool scopes only; keep those scopes unchanged.
     const refreshable =
       resource === this.origin + '/mcp' || scope.split(' ').includes('offline_access');
+    const fs = statfsSync(this.path);
+    if (fs.bavail * fs.bsize < setting('STORAGE_MIN_FREE_BYTES', 64 * 1024 * 1024))
+      throw new Error('temporarily_unavailable');
+    const count = this.db.prepare('SELECT count(*) AS n FROM tokens').get() as { n: number };
+    if (count.n + (refreshable ? 2 : 1) > this.tokenLimit)
+      throw new Error('temporarily_unavailable');
     if (!this.db.prepare('SELECT 1 FROM families WHERE id=?').get(family))
-      this.db.prepare('INSERT INTO families VALUES (?,0,?)').run(family, now() + 30 * 86400);
+      this.db
+        .prepare('INSERT INTO families(id,revoked,expires) VALUES (?,0,?)')
+        .run(family, now() + 30 * 86400);
+    const issued = (
+      this.db.prepare('SELECT issued FROM families WHERE id=?').get(family) as { issued: number }
+    ).issued;
+    if (issued >= this.familyLimit) throw new Error('temporarily_unavailable');
+    this.db.prepare('UPDATE families SET issued=issued+1 WHERE id=?').run(family);
     const familyExpiry = (
       this.db.prepare('SELECT expires FROM families WHERE id=?').get(family) as { expires: number }
     ).expires;
@@ -290,7 +356,8 @@ export class OAuth {
     }
     if (!p.startsWith('/oauth/')) return false;
     try {
-      this.limit('oauth', 600, 60);
+      this.prune();
+      if (!['/oauth/token', '/oauth/revoke'].includes(p)) this.limit('oauth', 600, 60);
       if (p === '/oauth/register' && req.method === 'POST') {
         this.limit('register', 60, 3600);
         if (
@@ -451,8 +518,10 @@ export class OAuth {
               !token ||
               token.client !== q.get('client_id') ||
               (q.has('resource') && token.resource !== q.get('resource'))
-            )
+            ) {
+              this.invalid.take(req.socket?.remoteAddress || 'unknown');
               throw new Error('invalid_grant');
+            }
             if (token.used) {
               this.db.prepare('UPDATE families SET revoked=1 WHERE id=?').run(token.family);
               this.db.exec('COMMIT');
@@ -466,6 +535,19 @@ export class OAuth {
             )
               throw new Error('invalid_grant');
             if (q.has('scope') && q.get('scope') !== token.scope) throw new Error('invalid_scope');
+            this.limit('refresh', 600, 60);
+            const family = this.db
+              .prepare('SELECT refresh_window,refresh_requests FROM families WHERE id=?')
+              .get(token.family) as { refresh_window: number; refresh_requests: number };
+            if (family.refresh_window > now() && family.refresh_requests >= 6)
+              throw new Error('temporarily_unavailable');
+            this.db
+              .prepare('UPDATE families SET refresh_window=?,refresh_requests=? WHERE id=?')
+              .run(
+                family.refresh_window > now() ? family.refresh_window : now() + 60,
+                family.refresh_window > now() ? family.refresh_requests + 1 : 1,
+                token.family,
+              );
             this.db.prepare('UPDATE tokens SET used=1 WHERE digest=?').run(token.digest);
             const issued = this.issue(token.client, token.scope, token.resource, token.family);
             this.db.exec('COMMIT');
@@ -484,15 +566,23 @@ export class OAuth {
         const row = this.db
           .prepare('SELECT family,client FROM tokens WHERE digest=?')
           .get(hash(q.get('token') || '')) as { family: string; client: string } | undefined;
-        if (row && row.client === q.get('client_id'))
+        if (row && row.client === q.get('client_id')) {
+          this.limit('revoke', 600, 60);
           this.db.prepare('UPDATE families SET revoked=1 WHERE id=?').run(row.family);
+        } else this.invalid.take(req.socket?.remoteAddress || 'unknown');
         json(res, 200, {});
         return true;
       }
       json(res, 405, { error: 'invalid_request' });
       return true;
     } catch (e) {
+      if (e instanceof Fault) {
+        if (e.status === 429) res.setHeader('Retry-After', '60');
+        json(res, e.status, { error: e.status === 429 ? 'temporarily_unavailable' : e.code });
+        return true;
+      }
       const code = e instanceof Error ? e.message : '';
+      if (code === 'temporarily_unavailable') res.setHeader('Retry-After', '60');
       json(res, code === 'temporarily_unavailable' ? 429 : 400, {
         error: [
           'invalid_client',

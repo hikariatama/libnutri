@@ -43,10 +43,17 @@ public actor CloudSession {
     private var tokens: OAuthTokens?
     private var refreshing: Task<OAuthTokens, any Error>?
     private var generation = UUID()
-    public init(vault: any TokenVault, transport: any HTTPTransport = URLTransport()) {
+    private let logout: (any LogoutState)?
+    private var logoutPending = false
+    public init(
+        vault: any TokenVault, transport: any HTTPTransport = URLTransport(),
+        logout: (any LogoutState)? = nil
+    ) {
         self.vault = vault
         self.transport = transport
-        if let raw = try? vault.read(), let data = raw.data(using: .utf8) {
+        self.logout = logout
+        logoutPending = logout.map { (try? $0.pending()) ?? true } ?? false
+        if !logoutPending, let raw = try? vault.read(), let data = raw.data(using: .utf8) {
             tokens = try? JSONDecoder().decode(OAuthTokens.self, from: data)
         }
     }
@@ -77,6 +84,7 @@ public actor CloudSession {
         tokens = value
     }
     public func authorize(code: String, verifier: String) async throws {
+        guard !logoutPending else { throw TrackerError.localCleanup }
         generation = UUID()
         refreshing?.cancel()
         refreshing = nil
@@ -90,7 +98,7 @@ public actor CloudSession {
         try save(value)
     }
     public func access(forceRefresh: Bool = false) async throws -> String {
-        guard let old = tokens else { throw TrackerError.signedOut }
+        guard !logoutPending, let old = tokens else { throw TrackerError.signedOut }
         if !forceRefresh, (old.expiresAt ?? .distantPast).timeIntervalSinceNow > 45 {
             return old.accessToken
         }
@@ -123,13 +131,17 @@ public actor CloudSession {
             throw error
         }
     }
-    public func signOut() async throws {
+    public func signOut(keepPending: Bool = false) async throws {
         let old = tokens
+        logoutPending = true
+        // Credential removal is attempted even if writing the independent marker fails.
+        try? logout?.setPending(true)
         generation = UUID()
         refreshing?.cancel()
         refreshing = nil
         tokens = nil
         try vault.delete()
+        if !keepPending { try completeSignOut() }
         if let old {
             var request = URLRequest(url: Self.issuer.appendingPathComponent("oauth/revoke"))
             request.httpMethod = "POST"
@@ -138,8 +150,15 @@ public actor CloudSession {
                 "application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             request.httpBody = "client_id=\(Self.clientID)&token=\(old.refreshToken)".data(
                 using: .utf8)
-            _ = try? await transport.send(request)
+            let transport = self.transport
+            Task { _ = try? await transport.send(request) }
         }
+    }
+    public func completeSignOut() throws {
+        // Retry deletion as well: a failed previous attempt must never be marked complete.
+        try vault.delete()
+        try logout?.setPending(false)
+        logoutPending = false
     }
 }
 public struct CloudSettings: Codable, Sendable {

@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { storageGuards } from './storage.js';
 
 const definitions: Record<string, string> = {
   entries: 'id TEXT NOT NULL,data TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0',
@@ -12,6 +13,9 @@ const definitions: Record<string, string> = {
   audit: 'id TEXT NOT NULL,action TEXT,entry_id TEXT,created INTEGER NOT NULL',
 };
 export function initializeDatabase(db: DatabaseSync, key: Buffer, ownerId?: string) {
+  const version = (db.prepare('PRAGMA user_version').get() as { user_version: number })
+    .user_version;
+  if (version > 3) throw Error('Unsupported database schema version');
   db.exec(
     'PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;',
   );
@@ -58,9 +62,18 @@ export function initializeDatabase(db: DatabaseSync, key: Buffer, ownerId?: stri
       }
       for (const name of Object.keys(definitions)) db.exec(`DROP TABLE legacy_${name}`);
     }
-    db.exec(
-      'CREATE INDEX IF NOT EXISTS operations_tenant_entry ON operations(user_id,entry_id); PRAGMA user_version=2; COMMIT',
-    );
+    const cancellationColumns = db.prepare('PRAGMA table_info(cancelled_operations)').all() as {
+      name: string;
+    }[];
+    if (!cancellationColumns.some((c) => c.name === 'created')) {
+      db.exec('ALTER TABLE cancelled_operations ADD COLUMN created INTEGER NOT NULL DEFAULT 0');
+      db.prepare('UPDATE cancelled_operations SET created=?').run(Date.now());
+    }
+    storageGuards(db);
+    db.exec(`CREATE INDEX IF NOT EXISTS operations_tenant_entry ON operations(user_id,entry_id);
+      CREATE INDEX IF NOT EXISTS audit_tenant_created ON audit(user_id,created);
+      CREATE INDEX IF NOT EXISTS cancelled_tenant_created ON cancelled_operations(user_id,created);
+      PRAGMA user_version=3; COMMIT`);
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;

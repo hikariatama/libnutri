@@ -43,11 +43,23 @@ struct SettingsView: View {
                             }
                         }.disabled(saving)
                     }
+                    if model.migrationCleanupPending {
+                        Button("Remove local migration copy") {
+                            do { try model.cleanupMigrationArchive() } catch {
+                                errorMessage = TrackerError.normalize(error).message
+                            }
+                        }
+                    }
                     Button("Sign out") {
                         Task {
                             await model.signOut()
-                            dismiss()
                         }
+                    }.disabled(model.signingOut)
+                    if model.needsImport {
+                        Text(
+                            "Unimported meals stay on this iPhone until you import or delete them."
+                        )
+                        .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
                 accountSection

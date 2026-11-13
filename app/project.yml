@@ -36,8 +36,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: libnutri
-        CFBundleShortVersionString: "0.0.1"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "0.0.2"
+        CFBundleVersion: "10"
         CFBundleURLTypes:
           - CFBundleURLName: so.avx.Nutri.oauth
             CFBundleURLSchemes: [nutritiontracker]

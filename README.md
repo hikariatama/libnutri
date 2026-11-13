@@ -20,7 +20,7 @@
   </tbody>
 </table>
 
-CI replaces the draft for this version on rebuild. Before publication, maintainers can download it from [Releases](https://github.com/hikariatama/libnutri/releases). Checksums: `SHA256SUMS.txt`.
+CI replaces the draft for this version on rebuild. Published versions are immutable: new binaries require a new version and manual publication of its draft. Before publication, maintainers can download it from [Releases](https://github.com/hikariatama/libnutri/releases). Checksums: `SHA256SUMS.txt`.
 
 The IPA requires signing with your Apple account before installation.
 

@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { Store, Fault, nutrition, type Operation, type Nutrition } from './store.js';
+import { Store, Fault, nutrition, uuid, type Operation, type Nutrition } from './store.js';
+import { Capacity, setting } from './limits.js';
 const prompt = readFileSync(new URL('./nutrition-prompt.txt', import.meta.url), 'utf8').replace(
   /\n$/,
   '',
@@ -58,18 +59,54 @@ export class Worker {
     private send: typeof fetch = fetch,
     private wait: typeof sleep = sleep,
     private jitter = () => Math.random() * 250,
+    private capacity = new Capacity(
+      setting('AI_CONCURRENCY', 8),
+      setting('AI_AUDIO_BYTES', 32 * 1024 * 1024),
+    ),
+    private perAccount = setting('AI_ACCOUNT_CONCURRENCY', 2),
   ) {}
-  launch(op: Operation, audio?: Buffer) {
+  checkCapacity(operationID: string, audioBytes = 0) {
+    if (this.store.operation(uuid(operationID))) return;
+    if (
+      this.running.size + this.pending.size >= this.perAccount ||
+      !this.capacity.available(audioBytes)
+    )
+      throw new Fault('rate_limited', 429);
+  }
+  start(id: string, kind: Operation['kind'], input: Record<string, unknown>, audio?: Buffer) {
+    const operationID = uuid(input.operationID);
+    const settings = this.store.settings();
+    const model = kind === 'analysis' ? settings.nutritionModel : settings.transcriptionModel;
+    if (this.store.operation(operationID)) return this.store.start(id, kind, input, model);
+    this.checkCapacity(operationID, audio?.length);
+    const release = this.capacity.take(audio?.length);
+    try {
+      const result = this.store.start(id, kind, input, model);
+      if (result.fresh) this.launch(result.operation, audio, release);
+      else release();
+      return result;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+  launch(op: Operation, audio?: Buffer, reserved?: () => void) {
+    if (!reserved && this.running.size + this.pending.size >= this.perAccount)
+      throw new Fault('rate_limited', 429);
+    const release = reserved || this.capacity.take(audio?.length);
     const controller = new AbortController();
     this.running.set(op.id, controller);
-    void this.run(op, controller.signal, audio)
+    void this.run(op, AbortSignal.any([controller.signal, AbortSignal.timeout(240000)]), audio)
       .catch(() => console.error('Operation persistence failed'))
-      .finally(() => this.running.delete(op.id));
+      .finally(() => {
+        this.running.delete(op.id);
+        release();
+      });
   }
-  cancel(id: string) {
+  cancel(id: string, persist = true) {
     this.running.get(id)?.abort();
     this.pending.delete(id);
-    this.store.cancel(id);
+    if (persist) this.store.cancel(id);
   }
   cancelAll() {
     for (const id of new Set([...this.running.keys(), ...this.pending.keys()])) this.cancel(id);
@@ -151,7 +188,7 @@ export class Worker {
           if (retry) {
             const seconds = Number(retry);
             const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retry) - Date.now();
-            if (Number.isFinite(ms)) delay = Math.max(delay, ms);
+            if (Number.isFinite(ms)) delay = Math.min(30000, Math.max(delay, ms));
           }
           if (!r.ok)
             throw new Fault(
@@ -181,7 +218,8 @@ export class Worker {
             }
             this.commit(op, nutrition(value));
           } else {
-            if (typeof data?.text !== 'string') throw new Fault('invalid_response');
+            if (typeof data?.text !== 'string' || data.text.length > 10000)
+              throw new Fault('invalid_response');
             if (!data.text.trim()) throw new Fault('no_speech');
             this.commit(op, data.text);
           }
@@ -205,7 +243,8 @@ export class Worker {
         }
       }
     } catch (error) {
-      if (!signal.aborted) this.store.fail(op, error instanceof Fault ? error.code : 'connection');
+      if (!signal.aborted || signal.reason?.name === 'TimeoutError')
+        this.store.fail(op, error instanceof Fault ? error.code : 'connection');
     }
   }
 }

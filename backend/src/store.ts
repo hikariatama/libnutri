@@ -3,15 +3,9 @@ import { initializeDatabase } from './tenancy.js';
 import { mkdirSync } from 'node:fs';
 import { randomUUID, createHash, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { Decimal } from 'decimal.js';
-
-export class Fault extends Error {
-  constructor(
-    public code: string,
-    public status = 400,
-  ) {
-    super(code);
-  }
-}
+import { Fault } from './fault.js';
+import { setting } from './limits.js';
+export { Fault } from './fault.js';
 export type Nutrition = { calories: number; protein: number; fiber: number };
 export type Entry = {
   id: string;
@@ -88,6 +82,10 @@ export class Store {
   db: DatabaseSync;
   onChange?: () => void;
   private changeQueued = false;
+  private transactionDepth = 0;
+  private lastMaintenance = 0;
+  private cancellationLimit = setting('CANCELLATION_RESERVATIONS', 4096);
+  private cancellationTTL = 7 * 86400000;
   private changed() {
     if (this.changeQueued) return;
     this.changeQueued = true;
@@ -106,18 +104,33 @@ export class Store {
     if (encryptionKey.length !== 32) throw Error('MASTER_KEY must contain 32 bytes');
     mkdirSync(path, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path + '/nutri.sqlite');
-    initializeDatabase(this.db, encryptionKey, legacyOwnerId);
-    this.prepare('INSERT OR IGNORE INTO settings VALUES ($user,?,?)').run(
-      'startedAt',
-      String(Date.now()),
-    );
+    try {
+      initializeDatabase(this.db, encryptionKey, legacyOwnerId);
+      this.prepare('INSERT OR IGNORE INTO settings VALUES ($user,?,?)').run(
+        'startedAt',
+        String(Date.now()),
+      );
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
   private prepare(sql: string) {
     if (!sql.includes('$user')) throw Error('Unscoped tenant query');
     const statement = this.db.prepare(sql);
     const bindings = { $user: this.userId };
     return {
-      run: (...args: any[]) => statement.run(bindings, ...args),
+      run: (...args: any[]) => {
+        try {
+          return statement.run(bindings, ...args);
+        } catch (error) {
+          if (error instanceof Error && error.message.includes('tenant_storage_quota'))
+            throw new Fault('storage_quota', 409);
+          if (error instanceof Error && error.message.includes('storage_unavailable'))
+            throw new Fault('storage_unavailable', 503);
+          throw error;
+        }
+      },
       get: (...args: any[]) => statement.get(bindings, ...args),
       all: (...args: any[]) => statement.all(bindings, ...args),
     };
@@ -137,7 +150,9 @@ export class Store {
       }
   }
   transaction<T>(fn: () => T): T {
+    if (this.transactionDepth) return fn();
     this.db.exec('BEGIN IMMEDIATE');
+    this.transactionDepth++;
     try {
       const r = fn();
       this.db.exec('COMMIT');
@@ -145,7 +160,26 @@ export class Store {
     } catch (e) {
       this.db.exec('ROLLBACK');
       throw e;
+    } finally {
+      this.transactionDepth--;
     }
+  }
+  private maintain() {
+    if (Date.now() - this.lastMaintenance < 60000) return;
+    this.prepare('DELETE FROM cancelled_operations WHERE user_id=$user AND created<?').run(
+      Date.now() - this.cancellationTTL,
+    );
+    this.prepare('DELETE FROM audit WHERE user_id=$user AND created<?').run(
+      Date.now() - 30 * 86400000,
+    );
+    this.prepare(
+      `DELETE FROM operations WHERE user_id=$user AND id IN (
+      SELECT id FROM operations WHERE user_id=$user AND (
+        json_extract(data,'$.phase') IN ('succeeded','failed','interrupted') OR
+        (json_extract(data,'$.phase')='cancelled' AND json_extract(data,'$.updatedAt')<${Date.now() - this.cancellationTTL}))
+      ORDER BY rowid DESC LIMIT -1 OFFSET 1000)`,
+    ).run();
+    this.lastMaintenance = Date.now();
   }
   list(all = false): Entry[] {
     return (
@@ -171,34 +205,37 @@ export class Store {
     this.changed();
   }
   create(input: Record<string, unknown>): Entry {
-    const id = uuid(input.id || randomUUID());
-    const existing = this.prepare(
-      'SELECT data,deleted FROM entries WHERE user_id=$user AND id=?',
-    ).get(id) as { data: string; deleted: number } | undefined;
-    if (existing) {
-      if (existing.deleted) throw new Fault('deleted', 410);
-      const e: Entry = JSON.parse(existing.data);
-      if (e.originalInput !== (input.input || '')) throw new Fault('idempotency_conflict', 409);
+    return this.transaction(() => {
+      this.maintain();
+      const id = uuid(input.id || randomUUID());
+      const existing = this.prepare(
+        'SELECT data,deleted FROM entries WHERE user_id=$user AND id=?',
+      ).get(id) as { data: string; deleted: number } | undefined;
+      if (existing) {
+        if (existing.deleted) throw new Fault('deleted', 410);
+        const e: Entry = JSON.parse(existing.data);
+        if (e.originalInput !== (input.input || '')) throw new Fault('idempotency_conflict', 409);
+        return e;
+      }
+      const text = input.input === undefined ? '' : description(input.input);
+      const e: Entry = {
+        id,
+        originalInput: text,
+        draftInput: text,
+        inputSource: input.inputSource === 'voice' ? 'voice' : 'text',
+        nutrition: input.nutrition === undefined ? null : nutrition(input.nutrition),
+        day: day(input.day),
+        consumedAt: Date.now(),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        phase: input.nutrition ? 'ready' : 'pending',
+        activeOperationID: null,
+        version: 1,
+      };
+      this.prepare('INSERT INTO entries VALUES ($user,?,?,0)').run(id, JSON.stringify(e));
+      this.audit('create', id);
       return e;
-    }
-    const text = input.input === undefined ? '' : description(input.input);
-    const e: Entry = {
-      id,
-      originalInput: text,
-      draftInput: text,
-      inputSource: input.inputSource === 'voice' ? 'voice' : 'text',
-      nutrition: input.nutrition === undefined ? null : nutrition(input.nutrition),
-      day: day(input.day),
-      consumedAt: Date.now(),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      phase: input.nutrition ? 'ready' : 'pending',
-      activeOperationID: null,
-      version: 1,
-    };
-    this.prepare('INSERT INTO entries VALUES ($user,?,?,0)').run(id, JSON.stringify(e));
-    this.audit('create', id);
-    return e;
+    });
   }
   update(id: string, input: Record<string, unknown>): Entry {
     return this.transaction(() => {
@@ -230,13 +267,26 @@ export class Store {
     const e = this.get(id);
     if (e.version !== version) throw new Fault('version_conflict', 409);
     this.transaction(() => {
-      if (e.activeOperationID) this.cancel(e.activeOperationID);
       this.prepare("UPDATE entries SET deleted=1,data='{}' WHERE user_id=$user AND id=?").run(id);
       this.prepare('DELETE FROM operations WHERE user_id=$user AND entry_id=?').run(id);
       this.audit('delete', id);
     });
   }
   audit(action: string, id: string) {
+    if (action === 'delete') {
+      const allowed = this.prepare(
+        `SELECT 1 FROM storage_usage WHERE user_id=$user
+        AND rows<nutri_row_limit() AND bytes+1024<nutri_byte_limit() AND nutri_disk_available()=1`,
+      ).get();
+      if (!allowed) {
+        this.changed();
+        return;
+      }
+    }
+    this.prepare(
+      `DELETE FROM audit WHERE user_id=$user AND id IN (
+      SELECT id FROM audit WHERE user_id=$user ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET 9999)`,
+    ).run();
     this.prepare('INSERT INTO audit VALUES ($user,?,?,?,?)').run(
       randomUUID(),
       action,
@@ -273,6 +323,7 @@ export class Store {
   ): { entry: Entry; operation: Operation; fresh: boolean } {
     id = uuid(id);
     return this.transaction(() => {
+      this.maintain();
       const opID = uuid(input.operationID),
         text = kind === 'analysis' ? description(input.input) : '';
       if (this.prepare('SELECT 1 FROM cancelled_operations WHERE user_id=$user AND id=?').get(opID))
@@ -359,21 +410,34 @@ export class Store {
     });
   }
   cancel(id: string) {
-    id = uuid(id);
-    this.prepare('INSERT OR IGNORE INTO cancelled_operations VALUES ($user,?)').run(id);
-    const op = this.operation(id);
-    if (!op) return;
-    const e = this.current(op);
-    if (!e) return;
-    op.phase = 'cancelled';
-    op.waitingUntil = null;
-    this.saveOperation(op);
-    e.activeOperationID = null;
-    e.phase = e.nutrition ? 'ready' : 'interrupted';
-    e.version++;
-    this.put(e);
+    return this.transaction(() => {
+      this.maintain();
+      id = uuid(id);
+      const op = this.operation(id);
+      if (
+        !op &&
+        !this.prepare('SELECT 1 FROM cancelled_operations WHERE user_id=$user AND id=?').get(id)
+      ) {
+        const count = this.prepare(
+          'SELECT count(*) AS n FROM cancelled_operations WHERE user_id=$user',
+        ).get() as { n: number };
+        if (count.n >= this.cancellationLimit) throw new Fault('rate_limited', 429);
+        this.prepare('INSERT INTO cancelled_operations VALUES ($user,?,?)').run(id, Date.now());
+      }
+      if (!op) return;
+      const e = this.current(op);
+      if (!e) return;
+      op.phase = 'cancelled';
+      op.waitingUntil = null;
+      this.saveOperation(op);
+      e.activeOperationID = null;
+      e.phase = e.nutrition ? 'ready' : 'interrupted';
+      e.version++;
+      this.put(e);
+    });
   }
   receipt(id: string, kind: string, cost: unknown) {
+    if (typeof id !== 'string' || id.length > 512) throw new Fault('invalid_response');
     let amount: string | null = null;
     if (typeof cost === 'number' && Number.isFinite(cost) && cost >= 0)
       amount = new Decimal(cost.toString()).toString();
@@ -444,12 +508,20 @@ export class Store {
   }
   clear() {
     this.transaction(() => {
-      for (const op of this.operations()) if (this.current(op)) this.cancel(op.id);
-      this.prepare("UPDATE entries SET deleted=1,data='{}' WHERE user_id=$user").run();
-      for (const table of ['operations', 'receipts', 'imports', 'settings'])
+      for (const table of [
+        'operations',
+        'entries',
+        'receipts',
+        'imports',
+        'cancelled_operations',
+        'audit',
+      ])
         this.prepare(`DELETE FROM ${table} WHERE user_id=$user`).run();
-      this.setSetting('startedAt', String(Date.now()));
-      this.audit('clear', 'all');
+      this.prepare("DELETE FROM settings WHERE user_id=$user AND id<>'startedAt'").run();
+      this.prepare("UPDATE settings SET value=? WHERE user_id=$user AND id='startedAt'").run(
+        String(Date.now()),
+      );
+      this.changed();
     });
   }
   import(

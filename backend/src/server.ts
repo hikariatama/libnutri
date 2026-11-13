@@ -13,6 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { initializeDatabase } from './tenancy.js';
 import { landing } from './landing.js';
 import { mkdirSync } from 'node:fs';
+import { AuthenticationAdmission, Capacity, RateLimit, setting } from './limits.js';
 
 export function service(
   origin: string,
@@ -31,6 +32,17 @@ export function service(
     ownerId,
   };
   if (!auth.clientSecret) throw Error('An introspection credential is required');
+  const authAdmission = new AuthenticationAdmission();
+  const jobs = new Capacity(
+    setting('AI_CONCURRENCY', 8),
+    setting('AI_AUDIO_BYTES', 32 * 1024 * 1024),
+  );
+  const writes = new RateLimit(setting('WRITE_REQUESTS_PER_MINUTE', 120));
+  const globalWrites = new RateLimit(setting('GLOBAL_WRITE_REQUESTS_PER_MINUTE', 1200));
+  const writeAdmission = (id: string) => {
+    globalWrites.take('all');
+    writes.take(id);
+  };
   const host = new URL(origin).host,
     legacyOrigin = process.env.LEGACY_ORIGIN || 'https://nutri.avx.so';
   const legacyOAuth = new OAuth(legacyOrigin, path + '/oauth');
@@ -57,7 +69,7 @@ export function service(
         if (contexts.size >= 256) throw new Fault('too_many_requests', 429);
       }
       const store = new Store(path, key, id),
-        worker = new Worker(store, send),
+        worker = new Worker(store, send, undefined, undefined, jobs),
         changes = new ChangeFeed(store);
       value = { store, worker, changes, lastUsed: Date.now() };
       contexts.set(id, value);
@@ -83,9 +95,9 @@ export function service(
       const token = /^Bearer ([A-Za-z0-9_-]{20,512})$/.exec(req.headers.authorization || '')?.[1];
       if (token && legacyOAuth.verify(token, scope, legacyOrigin + (mcp ? '/mcp' : '')))
         return { id: ownerId, username: 'dan', owner: true };
-      return authorize(req, resource, scope, auth);
+      return authorize(req, resource, scope, auth, fetch, authAdmission);
     }
-    return authorize(req, resource, scope, auth);
+    return authorize(req, resource, scope, auth, fetch, authAdmission);
   };
   function helpers(principal: Principal) {
     const { store, worker, changes } = context(principal.id);
@@ -95,20 +107,13 @@ export function service(
       input: Record<string, unknown>,
       audio?: Buffer,
     ) => {
-      const settings = store.settings();
-      const result = store.start(
-        id,
-        kind,
-        input,
-        kind === 'analysis' ? settings.nutritionModel : settings.transcriptionModel,
-      );
-      if (result.fresh) worker.launch(result.operation, audio);
+      const result = worker.start(id, kind, input, audio);
       return { entry: result.entry, operation: result.operation };
     };
     const remove = (id: string, version: number) => {
       const op = store.get(id).activeOperationID;
       store.remove(id, version);
-      if (op) worker.cancel(op);
+      if (op) worker.cancel(op, false);
       return { deleted: true };
     };
     function mcp(req: IncomingMessage) {
@@ -157,6 +162,7 @@ export function service(
             try {
               const current = await requireToken(req, write ? 'nutrition:write' : 'nutrition:read');
               if (current.id !== principal.id) throw new Fault('invalid_token', 401);
+              if (write) writeAdmission(current.id);
               const result = await fn(input);
               return {
                 content: [{ type: 'text' as const, text: JSON.stringify(result) }],
@@ -166,7 +172,15 @@ export function service(
               const code = e instanceof Fault ? e.code : 'request_failed';
               return {
                 isError: true,
-                content: [{ type: 'text' as const, text: JSON.stringify({ error: code }) }],
+                content: [
+                  {
+                    type: 'text' as const,
+                    text: JSON.stringify({
+                      error: code,
+                      ...(e instanceof Fault && e.status === 429 ? { retryAfter: 2 } : {}),
+                    }),
+                  },
+                ],
               };
             }
           },
@@ -415,8 +429,11 @@ export function service(
           req.method === 'GET' ? 'nutrition:read' : 'nutrition:write',
         );
         const { store, worker, changes, start, remove } = helpers(principal);
+        if (req.method !== 'GET') writeAdmission(principal.id);
+        const bodyLimit =
+          p === '/api/v1/import' || /\/transcribe$/.test(p) ? 16 * 1024 * 1024 : 65536;
         const input: Record<string, any> = ['POST', 'PATCH', 'DELETE'].includes(req.method || '')
-          ? JSON.parse((await body(req, 16 * 1024 * 1024)) || '{}')
+          ? JSON.parse((await body(req, bodyLimit)) || '{}')
           : {};
         if (['user_id', 'userId', 'ownerId'].some((key) => Object.hasOwn(input, key)))
           throw new Fault('invalid_request');
@@ -522,9 +539,14 @@ export function service(
               if (
                 typeof input.audio !== 'string' ||
                 !input.audio.length ||
+                input.audio.length > 4 * Math.ceil((10 * 1024 * 1024) / 3) ||
                 !/^[A-Za-z0-9+/]*={0,2}$/.test(input.audio)
               )
                 throw new Fault('no_speech');
+              worker.checkCapacity(
+                uuid(input.operationID),
+                Math.ceil((input.audio.length * 3) / 4),
+              );
               audio = Buffer.from(input.audio, 'base64');
               if (
                 audio.length > 10 * 1024 * 1024 ||
@@ -581,6 +603,7 @@ export function service(
       throw new Fault('not_found', 404);
     } catch (error) {
       const fault = error instanceof Fault ? error : new Fault('invalid_request');
+      if (fault.status === 429) res.setHeader('Retry-After', '2');
       if (fault.status === 401)
         res.setHeader(
           'WWW-Authenticate',

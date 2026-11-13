@@ -56,14 +56,27 @@ private struct SignedInView: View {
                     .scaledToFit()
                     .frame(width: 197, height: 53)
                     .accessibilityLabel("libnutri")
-                Text("Sign in with libauth to continue")
-                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button(action: model.signIn) {
+                Text(
+                    model.logoutPending
+                        ? "Finish clearing this device before signing in"
+                        : "Sign in with libauth to continue"
+                )
+                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button(action: {
+                    if model.logoutPending {
+                        Task { await model.signOut() }
+                    } else {
+                        model.signIn()
+                    }
+                }) {
                     HStack {
-                        if model.signingIn { ProgressView() }
-                        Text(model.signingIn ? "Signing in…" : "Sign in")
+                        if model.signingIn || model.signingOut { ProgressView() }
+                        Text(
+                            model.logoutPending
+                                ? (model.signingOut ? "Clearing device…" : "Retry cleanup")
+                                : (model.signingIn ? "Signing in…" : "Sign in"))
                     }.frame(minWidth: 160, minHeight: 40)
-                }.buttonStyle(.glassProminent).disabled(model.signingIn)
+                }.buttonStyle(.glassProminent).disabled(model.signingIn || model.signingOut)
                 if let error = model.authError { ErrorNotice(message: error) }
             }.padding(32).frame(maxWidth: .infinity, maxHeight: .infinity).background(
                 Color.appBackground)

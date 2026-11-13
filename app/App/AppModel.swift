@@ -29,6 +29,9 @@ import SwiftUI
     private var accountEpoch = UUID()
     @Published private(set) var signedIn = false
     @Published private(set) var signingIn = false
+    @Published private(set) var signingOut = false
+    @Published private(set) var logoutPending = false
+    @Published private(set) var migrationCleanupPending = false
     @Published var authError: String?
     @Published private(set) var hasServerKey = false
     var needsImport: Bool {
@@ -36,7 +39,7 @@ import SwiftUI
             && (!legacyEntries.isEmpty || !spending.ledger.charges.isEmpty)
     }
     @Published private(set) var legacyEntries: [EntryRecord] = []
-    private let legacyURL: URL
+    private let migrationArchive: MigrationArchive
     private let recorder = AudioRecorder()
     private var microphoneTask: Task<Void, Never>?
     private var stoppedForTranscription = false
@@ -48,23 +51,31 @@ import SwiftUI
         self.defaults = defaults
         let spending = try SpendStore()
         self.spending = spending
-        session = CloudSession(vault: KeychainStore(account: "libnutri-oauth-session-v2"))
-        api = CloudAPI(session: session)
         let directory = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil,
             create: true)
-        legacyURL = directory.appendingPathComponent("nutri-local-migration.json")
+        let logoutFile = LogoutFile(
+            url: directory.appendingPathComponent("libnutri-logout-pending"))
+        session = CloudSession(
+            vault: KeychainStore(account: "libnutri-oauth-session-v2"), logout: logoutFile)
+        api = CloudAPI(session: session)
+        logoutPending =
+            defaults.bool(forKey: "logoutCleanupPending") || ((try? logoutFile.pending()) ?? true)
+        let archive = MigrationArchive(
+            url: directory.appendingPathComponent("nutri-local-migration.json"))
+        migrationArchive = archive
         if !defaults.bool(forKey: "cloudMigrationPrepared") {
             let old = try repository.load()
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .millisecondsSince1970
-            try encoder.encode(old.entries).write(
-                to: legacyURL,
-                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try archive.write(old.entries)
             defaults.set(true, forKey: "cloudMigrationPrepared")
         }
+        if defaults.bool(forKey: "cloudMigrationCompleted") {
+            do { try archive.remove() } catch { migrationCleanupPending = true }
+        } else {
+            try archive.excludeFromBackup()
+        }
         if !defaults.bool(forKey: "cloudMigrationCompleted"),
-            let data = try? Data(contentsOf: legacyURL)
+            let data = try? Data(contentsOf: archive.url)
         {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .millisecondsSince1970
@@ -91,7 +102,9 @@ import SwiftUI
         engine.onChange = { [weak self] in self?.refresh() }
         recorder.onInterruption = { [weak self] in self?.finishRecording() }
         recorder.onLevel = { [weak self] level in self?.audioLevel = level }
-        Task { await reconnect() }
+        Task {
+            if logoutPending { await signOut() } else { await reconnect() }
+        }
     }
     var day: ConsumptionDay { ConsumptionDay(date: selectedDate) }
     var totals: Nutrition { snapshot.totals(for: day) }
@@ -109,7 +122,7 @@ import SwiftUI
     }
     func entry(_ id: UUID) -> EntryRecord? { snapshot.entries.first { $0.id == id } }
     func signIn() {
-        guard !signingIn else { return }
+        guard !signingIn, !signingOut, !logoutPending else { return }
         signingIn = true
         authError = nil
         accountEpoch = UUID()
@@ -118,10 +131,12 @@ import SwiftUI
             defer { signingIn = false }
             do {
                 let grant = try await oauth.authorize()
+                guard accountEpoch == epoch, !logoutPending else { return }
                 try await session.authorize(code: grant.code, verifier: grant.verifier)
                 guard accountEpoch == epoch else { return }
                 await reconnect()
             } catch {
+                guard accountEpoch == epoch else { return }
                 if error as? NativeOAuth.Failure != .cancelled {
                     authError = "Couldn't sign in. Try again and confirm with your passkey."
                 }
@@ -129,6 +144,7 @@ import SwiftUI
         }
     }
     func reconnect() async {
+        guard !logoutPending, !signingOut else { return }
         let epoch = accountEpoch
         guard await session.signedIn else {
             signedIn = false
@@ -195,10 +211,17 @@ import SwiftUI
         try await api.importMeals(legacyEntries, spending: spending.ledger, importID: id)
         defaults.set(true, forKey: "cloudMigrationCompleted")
         legacyEntries = []
+        try cleanupMigrationArchive()
         await engine.refresh()
         await spending.refresh(api: api)
     }
     func signOut() async {
+        guard !signingOut else { return }
+        signingOut = true
+        defer { signingOut = false }
+        logoutPending = true
+        defaults.set(true, forKey: "logoutCleanupPending")
+        authError = nil
         accountEpoch = UUID()
         signedIn = false
         profile = nil
@@ -208,20 +231,41 @@ import SwiftUI
         startingRecording = false
         recorder.cleanup()
         showTextInput = false
-        showSettings = false
         engine.stopLocal()
-        do {
-            try engine.resetAccount()
-            try spending.clearAccount()
+        var failed = false
+        do { try await session.signOut(keepPending: true) } catch { failed = true }
+        do { try engine.resetAccount() } catch { failed = true }
+        do { try spending.clearAccount() } catch { failed = true }
+        do { try credentials.delete() } catch { failed = true }
+        if defaults.bool(forKey: "cloudMigrationCompleted") {
+            do { try cleanupMigrationArchive() } catch { failed = true }
+        }
+        if !failed {
+            do { try await session.completeSignOut() } catch { failed = true }
+        }
+        configuration = AIConfiguration()
+        hasServerKey = false
+        composerError = nil
+        composerText = ""
+        reportedIssues = [:]
+        reportedGlobalIssue = nil
+        if failed {
+            authError = TrackerError.localCleanup.message
+        } else {
             defaults.removeObject(forKey: "cacheUserID")
-            configuration = AIConfiguration()
-            hasServerKey = false
-            composerError = nil
-            composerText = ""
-            reportedIssues = [:]
-            reportedGlobalIssue = nil
-            try await session.signOut()
-        } catch { authError = "Couldn't clear this device's session. Try signing out again." }
+            defaults.removeObject(forKey: "logoutCleanupPending")
+            logoutPending = false
+            showSettings = false
+        }
+    }
+    func cleanupMigrationArchive() throws {
+        do {
+            try migrationArchive.remove()
+            migrationCleanupPending = false
+        } catch {
+            migrationCleanupPending = true
+            throw TrackerError.localCleanup
+        }
     }
     func refresh() {
         let old = snapshot
@@ -367,12 +411,13 @@ import SwiftUI
     func deleteAll() async throws {
         cancelComposer()
         try await engine.deleteAll()
-        try credentials.delete()
-        try? FileManager.default.removeItem(at: legacyURL)
-        legacyEntries = []
         defaults.set(true, forKey: "cloudMigrationCompleted")
+        legacyEntries = []
+        var failed = engine.globalIssue == .persistence
+        do { try credentials.delete() } catch { failed = true }
+        do { try cleanupMigrationArchive() } catch { failed = true }
         hasServerKey = false
-        try spending.reset()
+        do { try spending.reset() } catch { failed = true }
         ["nutritionModel", "transcriptionModel", "speechLanguage"].forEach(
             defaults.removeObject(forKey:))
         configuration = AIConfiguration()
@@ -381,6 +426,7 @@ import SwiftUI
         composerError = nil
         recordingFailed = false
         microphoneDenied = false
+        if failed { throw TrackerError.localCleanup }
         successPulse += 1
     }
 }

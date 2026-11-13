@@ -497,13 +497,18 @@ import Foundation
     public func resetAccount() throws {
         stopLocal()
         let empty = DatabaseSnapshot()
-        try persistence.save(empty)
         state = empty
         issues = [:]
         globalIssue = nil
         knownRemoteIDs = []
         pendingCache = false
         publish()
+        do { try persistence.save(empty) } catch {
+            pendingCache = true
+            globalIssue = .persistence
+            publish()
+            throw error
+        }
     }
     public func stopLocal() {
         accountGeneration = UUID()

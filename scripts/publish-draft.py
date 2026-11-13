@@ -81,7 +81,9 @@ def publish(github, version, sha, files, *, ref='refs/heads/main', notes=''):
     elif ref != 'refs/tags/' + tag:
         raise ValueError('Releases can only be built from main or their matching version tag')
     existing = next((r for r in github.pages('/releases') if r['tag_name'] == tag), None)
-    draft = existing['draft'] if existing else True
+    if existing and existing.get('draft') is not True:
+        raise RuntimeError('Published releases are immutable; increment VERSION for a new release')
+    draft = True
 
     reference = '/git/refs/tags/' + tag
     tag_ref = github.request('GET', '/git/ref/tags/' + tag)

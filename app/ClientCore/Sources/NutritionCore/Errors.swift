@@ -1,6 +1,7 @@
 import Foundation
 
 public enum TrackerError: Error, Equatable, Sendable {
+    case localCleanup, storageQuota
     case offline, connection, invalidKey, missingKey, insufficientBalance, unavailableModel
     case configuration, permission, invalidResponse, emptyInput, noSpeech, persistence, cancelled
     case signedOut, conflict, notFound
@@ -8,6 +9,9 @@ public enum TrackerError: Error, Equatable, Sendable {
     case rateLimited(TimeInterval?)
     public var message: String {
         switch self {
+        case .localCleanup: "Couldn't finish clearing this device. Try cleanup again."
+        case .storageQuota:
+            "This account has reached its storage limit. Ask the server owner to increase it, or delete data you no longer need."
         case .signedOut: "Your session has expired. Sign in again."
         case .conflict:
             "This meal changed on another client. Review the latest version and try again."
@@ -46,6 +50,8 @@ public enum TrackerError: Error, Equatable, Sendable {
     }
     public var category: String {
         switch self {
+        case .localCleanup: "local_cleanup"
+        case .storageQuota: "storage_quota"
         case .signedOut: "invalid_token"
         case .conflict: "version_conflict"
         case .notFound: "not_found"
@@ -97,8 +103,9 @@ extension TrackerError {
         case "nutrition_out_of_range": .nutritionOutOfRange
         case "empty_input", "input_too_long": .emptyInput
         case "no_speech", "record_again", "invalid_audio": .noSpeech
-        case "rate_limited": .rateLimited(nil)
-        case "connection", "interrupted", "auth_unavailable": .connection
+        case "rate_limited", "too_many_requests", "temporarily_unavailable": .rateLimited(nil)
+        case "storage_quota": .storageQuota
+        case "connection", "interrupted", "auth_unavailable", "storage_unavailable": .connection
         case "cancelled": .cancelled
         case "persistence": .persistence
         default: .invalidResponse

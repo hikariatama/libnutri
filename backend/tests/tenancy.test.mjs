@@ -34,6 +34,7 @@ test('legacy migration preserves data and costs, binds only the configured owner
   };
   raw.prepare('INSERT INTO entries VALUES (?,?,0)').run(entry.id, JSON.stringify(entry));
   raw.prepare('INSERT INTO receipts VALUES (?,?,?,?)').run('receipt', 'analysis', '0.1234', 1);
+  raw.prepare('INSERT INTO cancelled_operations VALUES (?)').run('cancel-before-arrival');
   const iv = randomBytes(12),
     cipher = createCipheriv('aes-256-gcm', key, iv);
   const encrypted = Buffer.concat([cipher.update('original-private-key'), cipher.final()]);
@@ -49,6 +50,12 @@ test('legacy migration preserves data and costs, binds only the configured owner
     assert.deepEqual(owner.get(entry.id), entry);
     assert.equal(owner.spending().total, '0.1234');
     assert.equal(owner.key(), 'original-private-key');
+    assert.equal(owner.db.prepare('PRAGMA user_version').get().user_version, 3);
+    assert(
+      owner.db.prepare('SELECT created FROM cancelled_operations WHERE user_id=?').get(a).created >
+        0,
+    );
+    const usage = owner.db.prepare('SELECT * FROM storage_usage WHERE user_id=?').get(a);
     assert.equal(other.list().length, 0);
     assert.equal(other.settings().hasKey, false);
     assert.throws(
@@ -58,6 +65,7 @@ test('legacy migration preserves data and costs, binds only the configured owner
     again = new Store(path, key, a, a);
     assert.deepEqual(again.get(entry.id), entry);
     assert.equal(again.key(), 'original-private-key');
+    assert.deepEqual(again.db.prepare('SELECT * FROM storage_usage WHERE user_id=?').get(a), usage);
     other.setSetting('openrouter', owner.setting('openrouter'));
     assert.throws(() => other.key());
   } finally {
