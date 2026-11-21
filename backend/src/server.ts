@@ -1,3 +1,4 @@
+import { browserError } from './pages.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -40,8 +41,10 @@ export function service(
   const writes = new RateLimit(setting('WRITE_REQUESTS_PER_MINUTE', 120));
   const globalWrites = new RateLimit(setting('GLOBAL_WRITE_REQUESTS_PER_MINUTE', 1200));
   const writeAdmission = (id: string) => {
-    globalWrites.take('all');
-    writes.take(id);
+    RateLimit.takeAll([
+      [writes, id],
+      [globalWrites, 'all'],
+    ]);
   };
   const host = new URL(origin).host,
     legacyOrigin = process.env.LEGACY_ORIGIN || 'https://nutri.avx.so';
@@ -87,9 +90,10 @@ export function service(
   }
   const requireToken = async (
     req: IncomingMessage,
+    pathname: string,
     scope = 'nutrition:read',
   ): Promise<Principal> => {
-    const mcp = req.url?.split('?')[0] === '/mcp',
+    const mcp = pathname === '/mcp',
       resource = origin + (mcp ? '/mcp' : '');
     if (req.headers.host === new URL(legacyOrigin).host) {
       const token = /^Bearer ([A-Za-z0-9_-]{20,512})$/.exec(req.headers.authorization || '')?.[1];
@@ -111,12 +115,17 @@ export function service(
       return { entry: result.entry, operation: result.operation };
     };
     const remove = (id: string, version: number) => {
-      const op = store.get(id).activeOperationID;
+      let op: string | null = null;
+      try {
+        op = store.get(id).activeOperationID;
+      } catch (error) {
+        if (!(error instanceof Fault) || error.code !== 'not_found') throw error;
+      }
       store.remove(id, version);
       if (op) worker.cancel(op, false);
       return { deleted: true };
     };
-    function mcp(req: IncomingMessage) {
+    function mcp(req: IncomingMessage, pathname: string) {
       const server = new McpServer(
         { name: 'libnutri', version: '1.0.0' },
         {
@@ -160,7 +169,11 @@ export function service(
           },
           async (input) => {
             try {
-              const current = await requireToken(req, write ? 'nutrition:write' : 'nutrition:read');
+              const current = await requireToken(
+                req,
+                pathname,
+                write ? 'nutrition:write' : 'nutrition:read',
+              );
               if (current.id !== principal.id) throw new Fault('invalid_token', 401);
               if (write) writeAdmission(current.id);
               const result = await fn(input);
@@ -338,13 +351,21 @@ export function service(
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'DENY');
-    const url = new URL(req.url || '/', origin),
-      p = url.pathname;
+    let url: URL;
+    try {
+      url = new URL(req.url || '/', origin);
+    } catch {
+      if (browserError(req, res, 400)) return;
+      json(res, 400, { error: 'invalid_url' });
+      return;
+    }
+    const p = url.pathname;
     if (p === '/health' && req.method === 'GET') {
       json(res, 200, { ok: true, version: '2.0.0' });
       return;
     }
     if (![host, new URL(legacyOrigin).host].includes(req.headers.host || '')) {
+      if (browserError(req, res, 421)) return;
       json(res, 421, { error: 'unexpected_host' });
       return;
     }
@@ -357,6 +378,7 @@ export function service(
         'https://codex.openai.com',
       ].includes(req.headers.origin)
     ) {
+      if (browserError(req, res, 403)) return;
       json(res, 403, { error: 'invalid_origin' });
       return;
     }
@@ -402,7 +424,7 @@ export function service(
         } else if (await legacyOAuth.handle(req, res, new URL(p, legacyOrigin))) return;
       }
       if (p === '/mcp') {
-        const principal = await requireToken(req);
+        const principal = await requireToken(req, p);
         const { mcp } = helpers(principal);
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
@@ -410,7 +432,7 @@ export function service(
           allowedHosts: [host, new URL(legacyOrigin).host],
           enableDnsRebindingProtection: true,
         });
-        const instance = mcp(req);
+        const instance = mcp(req, p);
         res.on('close', () => {
           void transport.close();
           void instance.close();
@@ -426,6 +448,7 @@ export function service(
       if (p.startsWith('/api/v1/')) {
         const principal = await requireToken(
           req,
+          p,
           req.method === 'GET' ? 'nutrition:read' : 'nutrition:write',
         );
         const { store, worker, changes, start, remove } = helpers(principal);
@@ -454,7 +477,7 @@ export function service(
           try {
             const value = await changes.wait(after, controller.signal);
             if (!res.destroyed) {
-              const current = await requireToken(req);
+              const current = await requireToken(req, p);
               if (current.id !== principal.id) throw new Fault('invalid_token', 401);
               json(res, 200, value);
             }
@@ -530,7 +553,7 @@ export function service(
           }
           if (action === 'draft' && req.method === 'PATCH') {
             if (typeof input.text !== 'string') throw new Fault('empty_input');
-            json(res, 200, { entry: store.draft(id, input.text) });
+            json(res, 200, { entry: store.draft(id, input.text, input.expectedVersion) });
             return;
           }
           if (req.method === 'POST' && (action === 'analyze' || action === 'transcribe')) {
@@ -609,6 +632,11 @@ export function service(
           'WWW-Authenticate',
           `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource${p === '/mcp' ? '/mcp' : ''}", scope="nutrition:read nutrition:write"`,
         );
+      if (
+        !res.headersSent &&
+        browserError(req, res, fault.status, p === '/mcp' ? new URL('/mcp', origin) : undefined)
+      )
+        return;
       if (!res.headersSent) json(res, fault.status, { error: fault.code });
       else res.end();
     }

@@ -4,14 +4,19 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 const files = [
   'index.html',
   'style.css',
+  'technical.css',
+  'site.webmanifest',
   'main.js',
+  'copy.js',
   'logo.svg',
   'icon.png',
+  'favicon.png',
   'fonts/huninn-subset.woff2',
   'fonts/OFL.txt',
 ];
 const types: Record<string, string> = {
   html: 'text/html; charset=utf-8',
+  webmanifest: 'application/manifest+json',
   css: 'text/css; charset=utf-8',
   js: 'text/javascript; charset=utf-8',
   svg: 'image/svg+xml',
@@ -20,7 +25,7 @@ const types: Record<string, string> = {
   txt: 'text/plain; charset=utf-8',
 };
 const policy =
-  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  "default-src 'none'; manifest-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 // Serves the static landing page from a fixed allowlist. `/` is HTML only for browsers;
 // API clients keep receiving the JSON service description.

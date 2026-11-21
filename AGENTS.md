@@ -17,9 +17,9 @@
 - Cancellation and deletion are durable/idempotent across late completions and restarts. Explicit nutrition must not invoke AI; reanalysis is an explicit paid operation.
 - Keep admission, request, audio, storage and history limits enforced transactionally across REST/MCP. Reject overload before consuming upstream resources; never silently discard meals or lifetime spending.
 - Migrations are transactional, repeatable and fail closed. An incorrect owner or master key must not create an empty replacement database or cross-account mapping.
-- Before stateful production changes, verify an off-host online backup and restoration, including ownership, decryption, counts and spending. Rollback pairs schema-compatible code/data and must not overwrite newer writes.
+- Rollback pairs schema-compatible code/data and must not overwrite newer writes.
 - Delete import archives only after acknowledged import; failed deletion remains visible and retryable. Exclude private archives from device backups and version control.
-- Production data, credentials, keys, actual host inventories and recovery reports belong outside the repository. Retain manual deployment, persistent storage and the previous rollback image/configuration.
+- Production data, credentials, keys, actual host inventories and recovery reports belong outside the repository. Retain persistent storage and the previous rollback image/configuration.
 
 ## Repository and releases
 

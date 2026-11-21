@@ -197,6 +197,7 @@ import Foundation
         issues[entryID] = nil
         cache()
         draftTasks[entryID]?.cancel()
+        let entry = state.entries[i]
         draftTasks[entryID] = Task { [weak self] in
             guard let self else { return }
             do {
@@ -205,7 +206,10 @@ import Foundation
                 if let cancellation = self.cancellationTasks[entryID] {
                     try await cancellation.value
                 }
-                try await self.api.draft(entryID, text: text)
+                let saved = try await self.api.draft(entry, text: text)
+                try Task.checkCancellation()
+                self.replace(saved)
+                self.cache()
                 self.draftTasks[entryID] = nil
             } catch {
                 if !Task.isCancelled {
@@ -223,12 +227,18 @@ import Foundation
         if let i = state.entries.firstIndex(where: { $0.id == entryID }) {
             let text = state.entries[i].originalInput
             state.entries[i].draftInput = nil
-            Task { try? await api.draft(entryID, text: text) }
+            try updateDraft(entryID: entryID, text: text)
         }
         cache()
     }
     @discardableResult private func prepare(day: ConsumptionDay) -> UUID {
-        if let id = state.composer.entryID, state.entries.contains(where: { $0.id == id }) {
+        if let id = state.composer.entryID, let i = state.entries.firstIndex(where: { $0.id == id })
+        {
+            if !isBusy(id), state.entries[i].nutrition == nil, state.entries[i].day != day {
+                state.entries[i].activeOperationID = nil
+                state.entries[i].day = day
+                cache()
+            }
             return id
         }
         let entry = EntryRecord(input: state.composer.text, source: state.composer.source, day: day)
@@ -302,7 +312,7 @@ import Foundation
                     if TrackerError.normalize(error) != .notFound { throw error }
                 }
                 if existing == nil {
-                    let entry: EntryRecord
+                    var entry: EntryRecord
                     do { entry = try await self.api.entry(entryID) } catch {
                         if TrackerError.normalize(error) == .notFound {
                             entry = try await self.api.create(old)
@@ -311,6 +321,14 @@ import Foundation
                         }
                     }
                     self.knownRemoteIDs.insert(entryID)
+                    try Task.checkCancellation()
+                    if entry.day != old.day && old.nutrition == nil {
+                        if let active = entry.activeOperationID {
+                            try await self.api.cancel(active)
+                            entry = try await self.api.entry(entryID)
+                        }
+                        entry = try await self.api.move(entry, day: old.day)
+                    }
                     try Task.checkCancellation()
                     guard self.live[entryID] == generation else { return }
                     if let audio {
@@ -465,11 +483,20 @@ import Foundation
         let account = accountGeneration
         draftTasks[id]?.cancel()
         draftTasks[id] = nil
-        let latest = try await api.entry(id)
+        // Join a possible create before deciding that the server row is absent.
+        live[id] = nil
+        tasks[id]?.cancel()
+        if let task = tasks[id] { await task.value }
         guard accountGeneration == account else { throw CancellationError() }
-        // Server invalidates the operation atomically before deleting the row.
-        do { try await api.delete(latest) } catch {
+        do {
+            let latest = try await api.entry(id)
+            guard accountGeneration == account else { throw CancellationError() }
+            try await api.delete(latest)
+        } catch {
             if TrackerError.normalize(error) != .notFound { throw error }
+            if let local = state.entries.first(where: { $0.id == id }) {
+                try await api.delete(local)
+            }
         }
         guard accountGeneration == account else { throw CancellationError() }
         live[id] = nil

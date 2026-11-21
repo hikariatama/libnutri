@@ -112,6 +112,60 @@ test('rotating rate-limit keys cannot evict live buckets; expired capacity is re
   rate.take('a');
 });
 
+test('source rate and concurrency rejections do not consume authentication budgets', () => {
+  const rate = new AuthenticationAdmission(2, 1, 3, 1);
+  rate.take('a')();
+  for (let i = 0; i < 20; i++) assert.throws(() => rate.take('a'), { status: 429 });
+  rate.take('b')();
+  rate.take('c')();
+  assert.throws(() => rate.take('d'), { status: 429 });
+
+  const concurrency = new AuthenticationAdmission(2, 1, 3, 3);
+  const release = concurrency.take('a');
+  for (let i = 0; i < 20; i++) assert.throws(() => concurrency.take('a'), { status: 429 });
+  const second = concurrency.take('b');
+  for (let i = 0; i < 20; i++) assert.throws(() => concurrency.take('c'), { status: 429 });
+  release();
+  release();
+  concurrency.take('c')();
+  second();
+  assert.throws(() => concurrency.take('d'), { status: 429 });
+});
+
+test('compound rate admission commits all budgets or none, including key capacity and expiry', () => {
+  let now = 0;
+  const account = new RateLimit(2, 10, 1, () => now);
+  const global = new RateLimit(1, 10, 1, () => now);
+  RateLimit.takeAll([
+    [account, 'a'],
+    [global, 'all'],
+  ]);
+  assert.throws(
+    () =>
+      RateLimit.takeAll([
+        [account, 'a'],
+        [global, 'all'],
+      ]),
+    { status: 429 },
+  );
+  account.take('a'); // The rejected compound request did not consume a's second slot.
+  now = 11;
+  RateLimit.takeAll([
+    [account, 'b'],
+    [global, 'all'],
+  ]);
+  const otherGlobal = new RateLimit(1, 10, 1, () => now);
+  assert.throws(
+    () =>
+      RateLimit.takeAll([
+        [otherGlobal, 'all'],
+        [account, 'c'],
+      ]),
+    { status: 429 },
+  );
+  otherGlobal.take('all'); // A later key-capacity failure also leaves earlier budgets untouched.
+});
+
 test('tenant and global AI limits preserve idempotency and reject before operation creation', async () => {
   const f = fixture();
   const second = new Store(f.path, randomBytes(32), other);
@@ -176,12 +230,16 @@ test('storage quotas roll back entire writes, isolate tenants, and clear auxilia
       f.store.db.prepare('SELECT * FROM storage_usage WHERE user_id=?').get(owner),
       before,
     );
-    assert.throws(() => f.store.draft(entry.id, 'я'.repeat(5000)), { code: 'storage_quota' });
+    assert.throws(() => f.store.draft(entry.id, 'я'.repeat(5000), entry.version), {
+      code: 'storage_quota',
+    });
     assert.equal(f.store.get(entry.id).draftInput, 'Meal');
     b.create({ input: 'Other account', day });
     // A disk-pressure rejection must still allow clearing the account.
     f.store.db.function('nutri_disk_available', () => 0);
-    assert.throws(() => f.store.draft(entry.id, 'Larger meal'), { code: 'storage_unavailable' });
+    assert.throws(() => f.store.draft(entry.id, 'Larger meal', entry.version), {
+      code: 'storage_unavailable',
+    });
     f.store.remove(entry.id, entry.version);
     assert.equal(f.store.list().length, 0);
     f.store.clear();

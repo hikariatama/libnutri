@@ -104,9 +104,9 @@ export class Worker {
       });
   }
   cancel(id: string, persist = true) {
+    if (persist) this.store.cancel(id);
     this.running.get(id)?.abort();
     this.pending.delete(id);
-    if (persist) this.store.cancel(id);
   }
   cancelAll() {
     for (const id of new Set([...this.running.keys(), ...this.pending.keys()])) this.cancel(id);

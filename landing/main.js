@@ -18,6 +18,7 @@
     { calories: 1610, protein: 59, fiber: 17 },
   ];
   let visible = true;
+  let controller;
 
   const show = (totals) => {
     phone.querySelector('[data-key="calories"]').textContent =
@@ -26,32 +27,45 @@
     phone.querySelector('[data-key="fiber"]').textContent = totals.fiber + ' g';
   };
 
-  // Resolves after `ms` of visible time, so the demo pauses while scrolled away.
-  const wait = (ms) =>
-    new Promise((resolve) => {
-      let last = performance.now();
+  // Cancel both timers and in-flight frames when the motion preference changes.
+  const frames = (advance) => {
+    const signal = controller.signal;
+    return new Promise((resolve, reject) => {
+      let frame;
+      const abort = () => {
+        cancelAnimationFrame(frame);
+        reject(signal.reason);
+      };
       const tick = (now) => {
-        if (visible && !document.hidden) ms -= now - last;
-        last = now;
-        if (ms <= 0) resolve();
-        else requestAnimationFrame(tick);
+        if (signal.aborted) return abort();
+        if (advance(now)) {
+          signal.removeEventListener('abort', abort);
+          resolve();
+        } else frame = requestAnimationFrame(tick);
       };
-      requestAnimationFrame(tick);
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+      else frame = requestAnimationFrame(tick);
     });
-
-  const count = (from, to, duration = 500) =>
-    new Promise((resolve) => {
-      const start = performance.now();
-      const frame = (now) => {
-        const t = Math.min((now - start) / duration, 1);
-        const eased = 1 - Math.pow(1 - t, 3);
-        const value = (key) => Math.round(from[key] + (to[key] - from[key]) * eased);
-        show({ calories: value('calories'), protein: value('protein'), fiber: value('fiber') });
-        if (t < 1) requestAnimationFrame(frame);
-        else resolve();
-      };
-      requestAnimationFrame(frame);
+  };
+  const wait = (ms) => {
+    let last = performance.now();
+    return frames((now) => {
+      if (visible && !document.hidden) ms -= now - last;
+      last = now;
+      return ms <= 0;
     });
+  };
+  const count = (from, to, duration = 500) => {
+    const start = performance.now();
+    return frames((now) => {
+      const t = Math.min((now - start) / duration, 1);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const value = (key) => Math.round(from[key] + (to[key] - from[key]) * eased);
+      show({ calories: value('calories'), protein: value('protein'), fiber: value('fiber') });
+      return t >= 1;
+    });
+  };
 
   // Step 1 is the request, 2–4 are tool calls, 5 is the reply.
   const step = (current) => {
@@ -151,8 +165,23 @@
     phone.closest('.demos'),
   );
 
-  if (reduced.matches) settle();
-  else loop();
+  const motionChanged = () => {
+    controller?.abort();
+    controller = new AbortController();
+    for (const svg of document.querySelectorAll('svg')) {
+      if (reduced.matches) {
+        svg.pauseAnimations?.();
+        svg.setCurrentTime?.(0);
+      } else svg.unpauseAnimations?.();
+    }
+    if (reduced.matches) settle();
+    else
+      loop().catch((error) => {
+        if (error?.name !== 'AbortError') throw error;
+      });
+  };
+  reduced.addEventListener('change', motionChanged);
+  motionChanged();
 
   for (const button of document.querySelectorAll('[data-copy]')) {
     button.addEventListener('click', async () => {

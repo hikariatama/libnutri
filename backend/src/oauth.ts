@@ -1,9 +1,11 @@
+import { page } from './pages.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, statfsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Fault } from './fault.js';
 import { Capacity, RateLimit, setting } from './limits.js';
+import { inspectOAuthRollback, restoreOAuthCounters } from './rollback-oauth.js';
 
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const secret = () => randomBytes(32).toString('base64url');
@@ -118,36 +120,44 @@ export class OAuth {
     this.resource = origin;
     mkdirSync(path, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path + '/state.sqlite');
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+    try {
+      inspectOAuthRollback(this.db);
+      this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, metadata TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS codes(digest TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS families(id TEXT PRIMARY KEY, revoked INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tokens(digest TEXT PRIMARY KEY, kind TEXT, client TEXT, family TEXT, scope TEXT, resource TEXT, expires INTEGER, used INTEGER DEFAULT 0);
       CREATE INDEX IF NOT EXISTS tokens_family ON tokens(family);`);
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const columns = this.db.prepare('PRAGMA table_info(families)').all() as { name: string }[];
-      for (const column of ['issued', 'refresh_window', 'refresh_requests'])
-        if (!columns.some((c) => c.name === column))
-          this.db.exec(`ALTER TABLE families ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
-      this.db.exec('CREATE INDEX IF NOT EXISTS tokens_expiry ON tokens(kind,expires); COMMIT');
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const rollback = inspectOAuthRollback(this.db);
+        const columns = this.db.prepare('PRAGMA table_info(families)').all() as { name: string }[];
+        for (const column of ['issued', 'refresh_window', 'refresh_requests'])
+          if (!columns.some((c) => c.name === column))
+            this.db.exec(`ALTER TABLE families ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+        restoreOAuthCounters(this.db, rollback);
+        this.db.exec('CREATE INDEX IF NOT EXISTS tokens_expiry ON tokens(kind,expires); COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+      this.prune();
+      const native: Client = {
+        client_id: 'nutrition-ios',
+        client_name: 'Nutri',
+        redirect_uris: ['nutritiontracker://oauth/callback'],
+        token_endpoint_auth_method: 'none',
+        application_type: 'native',
+      };
+      this.db
+        .prepare(
+          'INSERT INTO clients VALUES (?,?) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata',
+        )
+        .run(native.client_id, JSON.stringify(native));
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.db.close();
       throw error;
     }
-    this.prune();
-    const native: Client = {
-      client_id: 'nutrition-ios',
-      client_name: 'Nutri',
-      redirect_uris: ['nutritiontracker://oauth/callback'],
-      token_endpoint_auth_method: 'none',
-      application_type: 'native',
-    };
-    this.db
-      .prepare(
-        'INSERT INTO clients VALUES (?,?) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata',
-      )
-      .run(native.client_id, JSON.stringify(native));
   }
   private prune() {
     if (Date.now() - this.lastPrune < 60000) return;
@@ -426,11 +436,14 @@ export class OAuth {
           'Content-Security-Policy',
           // Chromium applies form-action to redirects from the submitted form.
           // Allow this validated client's callback origin as well as our POST.
-          `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${new URL(redir).protocol === 'nutritiontracker:' ? 'nutritiontracker:' : new URL(redir).origin}; frame-ancestors 'none'; base-uri 'none'`,
+          `default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; form-action 'self' ${new URL(redir).protocol === 'nutritiontracker:' ? 'nutritiontracker:' : new URL(redir).origin}; frame-ancestors 'none'; base-uri 'none'`,
         );
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(
-          `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Connect Nutri</title><body style="color-scheme:dark;max-width:560px;margin:10vh auto;padding:24px;font:18px system-ui"><h1>Connect Nutri</h1><p>${escape(client.client_name)} will be able to read your meals and spending.${scope.includes('nutrition:write') ? ' It can also add, edit, delete and reanalyze meals, and change your nutrition settings.' : ''}</p>${q.get('resource') === this.origin + '/mcp' || scope.split(' ').includes('offline_access') ? '<p>This connection can renew access automatically for up to 30 days. Disconnect it to revoke access.</p>' : ''}<p>Food descriptions and audio you submit for processing are sent to OpenRouter and its model providers. Your meals are stored on your private Nutri server.</p><form method="post" action="/oauth/consent"><input type="hidden" name="csrf" value="${csrf}"><button name="decision" value="allow">Connect</button> <button name="decision" value="deny">Cancel</button></form></body></html>`,
+          page(
+            'nutrition app',
+            `<h1>Connect Nutri</h1><p>${escape(client.client_name)} will be able to read your meals and spending.${scope.includes('nutrition:write') ? ' It can also add, edit, delete and reanalyze meals, and change your nutrition settings.' : ''}</p>${q.get('resource') === this.origin + '/mcp' || scope.split(' ').includes('offline_access') ? '<p>This connection can renew access automatically for up to 30 days. Disconnect it to revoke access.</p>' : ''}<p>Food descriptions and audio you submit for processing are sent to OpenRouter and its model providers. Your meals are stored on your private Nutri server.</p><form method="post" action="/oauth/consent"><input type="hidden" name="csrf" value="${csrf}"><button class="btn primary" name="decision" value="allow">Connect</button> <button class="btn" name="decision" value="deny">Cancel</button></form>`,
+          ),
         );
         return true;
       }

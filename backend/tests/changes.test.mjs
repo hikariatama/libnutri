@@ -110,3 +110,51 @@ test('disconnect cleans waiters; rolled-back writes do not wake clients; setting
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('256 waiters share one full change snapshot without changing cursors, limits or tenants', async () => {
+  const dir = mkdtempSync(tmpdir() + '/nutri-changes-fanout-');
+  const key = randomBytes(32);
+  const store = new Store(dir, key, '11111111-1111-4111-8111-111111111111');
+  const other = new Store(dir, key, '22222222-2222-4222-8222-222222222222');
+  const feed = new ChangeFeed(store),
+    foreign = new ChangeFeed(other);
+  const controller = new AbortController();
+  try {
+    const day = { key: '2026-11-14', timeZoneID: 'Asia/Ho_Chi_Minh' };
+    for (let i = 0; i < 24; i++) store.create({ input: 'synthetic '.repeat(800), day });
+    await Promise.resolve();
+    const cursor = feed.capture().cursor;
+    const waiting = Array.from({ length: 256 }, () => feed.wait(cursor, controller.signal));
+    await assert.rejects(feed.wait(cursor, controller.signal), { status: 429 });
+    let reads = 0;
+    const list = store.list.bind(store);
+    store.list = (...args) => {
+      reads++;
+      return list(...args);
+    };
+    const foreignWait = foreign.wait(foreign.capture().cursor, controller.signal, 15);
+    store.setSetting('nutritionModel', 'synthetic-model');
+    const snapshots = await Promise.all(waiting);
+    assert.equal(reads, 1);
+    assert.equal(feed.pending, 0);
+    for (const snapshot of snapshots) {
+      assert.strictEqual(snapshot, snapshots[0]);
+      assert.equal(snapshot.state.entries.length, 24);
+      assert.equal(snapshot.settings.nutritionModel, 'synthetic-model');
+      assert.notEqual(snapshot.cursor, cursor);
+    }
+    assert.equal((await foreignWait).state, null);
+    const old = snapshots[0];
+    store.create({ input: 'later synthetic meal', day });
+    await Promise.resolve();
+    assert.equal(old.state.entries.length, 24);
+    const immediate = await feed.wait(old.cursor, controller.signal);
+    assert.equal(immediate.state.entries.length, 25);
+    assert.notEqual(immediate.cursor, old.cursor);
+  } finally {
+    controller.abort();
+    store.db.close();
+    other.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

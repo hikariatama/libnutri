@@ -1,0 +1,109 @@
+@font-face {
+  font-family: Huninn;
+  src: url('/fonts/huninn-subset.woff2') format('woff2');
+  font-display: swap;
+}
+:root {
+  color-scheme: dark;
+  background: #0b0b0b;
+  color: #ededeb;
+  font:
+    16px/1.5 Huninn,
+    ui-rounded,
+    system-ui,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: 1fr auto;
+  text-align: center;
+  padding: max(24px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+    max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+}
+main {
+  width: min(100%, 560px);
+  margin: auto;
+  overflow-wrap: anywhere;
+}
+header p {
+  margin: 0;
+}
+header p:last-child,
+main > p {
+  color: #a8a7a3;
+}
+h1 {
+  font-weight: 400;
+}
+.display {
+  font-size: clamp(44px, 5.4vw, 80px);
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  line-height: 0.95;
+  margin: 32px 0 0;
+}
+a {
+  color: inherit;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 0 15px;
+  border-radius: 999px;
+  border: 1px solid #ffffff12;
+  background: #1b1b1b;
+  color: #ededeb;
+  font: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+.btn:hover {
+  background: #222;
+}
+.btn.primary {
+  background: #ededeb;
+  color: #0b0b0b;
+}
+.btn:active {
+  transform: scale(0.97);
+}
+footer {
+  padding-top: 24px;
+  color: #a8a7a3;
+  font-size: 13px;
+}
+.skip {
+  position: absolute;
+  left: 20px;
+  top: 12px;
+}
+.skip:not(:focus) {
+  clip-path: inset(100%);
+}
+:focus-visible {
+  outline: 2px solid #ededeb;
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn:active {
+    transform: none;
+  }
+}
+[hidden] {
+  display: none;
+}
+code {
+  display: inline-block;
+  background: #141414;
+  padding: 7px 12px;
+  border-radius: 10px;
+  font-size: 0.95em;
+}

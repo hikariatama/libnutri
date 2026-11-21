@@ -381,6 +381,13 @@ test('storage failure retains validated values in memory and retries saving with
     assert.equal(worker.operation(operation.id).errorCategory, 'persistence');
     assert.deepEqual(f.store.get(e.id).nutrition, values);
     assert.equal(f.store.get(e.id).draftInput, 'edited');
+    const cancel = f.store.cancel.bind(f.store);
+    f.store.cancel = () => {
+      throw Error('simulated cancellation failure');
+    };
+    assert.throws(() => worker.cancel(operation.id));
+    assert.equal(worker.operation(operation.id).errorCategory, 'persistence');
+    f.store.cancel = cancel;
     f.store.complete = complete;
     worker.retrySave(operation.id);
     assert.equal(calls, 1);
@@ -424,6 +431,73 @@ test('delete-all discards late billing and results from the previous data genera
     assert.equal(f.store.list().length, 0);
     assert.equal(f.store.spending().total, '0');
     assert.equal(f.store.spending().unknownCount, 0);
+  } finally {
+    f.close();
+  }
+});
+
+test('draft writes require current version and preserve a winning draft', () => {
+  const f = fixture();
+  try {
+    const e = f.store.create({ input: 'meal', day });
+    const saved = f.store.draft(e.id, 'new draft', e.version);
+    assert.equal(saved.version, e.version + 1);
+    assert.ok(saved.updatedAt >= e.updatedAt);
+    assert.throws(() => f.store.draft(e.id, 'stale draft', e.version), {
+      code: 'version_conflict',
+    });
+    assert.equal(f.store.get(e.id).draftInput, 'new draft');
+  } finally {
+    f.close();
+  }
+});
+test('day and import schemas protect snapshot decoding and ignore extra fields', () => {
+  const f = fixture();
+  try {
+    for (const timeZoneID of [undefined, null, '', 42]) {
+      assert.throws(() => f.store.create({ input: 'meal', day: { key: day.key, timeZoneID } }), {
+        code: 'invalid_timezone',
+      });
+    }
+    const e = f.store.create({ input: 'meal', day });
+    for (const patch of [
+      { inputSource: undefined },
+      { inputSource: 'other' },
+      { draftInput: 42 },
+    ]) {
+      assert.throws(() => f.store.import(randomUUID(), [{ ...e, id: randomUUID(), ...patch }]), {
+        code: 'invalid_import',
+      });
+    }
+    const id = randomUUID();
+    f.store.import(randomUUID(), [{ ...e, id, extra: 'discard', day: { ...day, extra: true } }]);
+    assert.equal(f.store.get(id).extra, undefined);
+    assert.deepEqual(f.store.get(id).day, day);
+  } finally {
+    f.close();
+  }
+});
+test('deletion before delayed creation reserves the entry ID', () => {
+  const f = fixture();
+  try {
+    const id = randomUUID();
+    f.store.remove(id, 1);
+    f.store.remove(id, 1);
+    assert.throws(() => f.store.create({ id, input: 'meal', day }), { code: 'deleted' });
+    assert.deepEqual(f.store.list(), []);
+  } finally {
+    f.close();
+  }
+});
+
+test('import accepts omitted optional draftInput emitted by Swift Codable', () => {
+  const f = fixture();
+  try {
+    const e = f.store.create({ input: 'meal', day });
+    delete e.draftInput;
+    e.id = randomUUID();
+    f.store.import(randomUUID(), [e]);
+    assert.equal(f.store.get(e.id).draftInput, null);
   } finally {
     f.close();
   }

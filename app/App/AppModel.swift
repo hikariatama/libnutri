@@ -36,9 +36,10 @@ import SwiftUI
     @Published private(set) var hasServerKey = false
     var needsImport: Bool {
         profile?.legacyImportAllowed == true && !defaults.bool(forKey: "cloudMigrationCompleted")
-            && (!legacyEntries.isEmpty || !spending.ledger.charges.isEmpty)
+            && (!legacyEntries.isEmpty || !legacySpending.charges.isEmpty)
     }
     @Published private(set) var legacyEntries: [EntryRecord] = []
+    private var legacySpending = SpendLedger()
     private let migrationArchive: MigrationArchive
     private let recorder = AudioRecorder()
     private var microphoneTask: Task<Void, Never>?
@@ -74,12 +75,12 @@ import SwiftUI
         } else {
             try archive.excludeFromBackup()
         }
-        if !defaults.bool(forKey: "cloudMigrationCompleted"),
-            let data = try? Data(contentsOf: archive.url)
-        {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .millisecondsSince1970
-            legacyEntries = (try? decoder.decode([EntryRecord].self, from: data)) ?? []
+        if !defaults.bool(forKey: "cloudMigrationCompleted") {
+            legacyEntries = try archive.read()
+            if !FileManager.default.fileExists(atPath: archive.spendingURL.path) {
+                try archive.writeSpending(spending.ledger)
+            }
+            legacySpending = try archive.readSpending()
         }
         engine = try MealEngine(persistence: repository, api: api)
         snapshot = engine.state
@@ -89,7 +90,14 @@ import SwiftUI
         configuration.transcriptionModel =
             defaults.string(forKey: "transcriptionModel") ?? configuration.transcriptionModel
         configuration.language = .automatic
-        AudioRecorder.cleanOrphans()
+        do {
+            try AudioRecorder.cleanOrphans()
+        } catch {
+            // Reuse the existing fail-closed sign-out/retry path before reconnecting.
+            logoutPending = true
+            defaults.set(true, forKey: "logoutCleanupPending")
+            authError = TrackerError.localCleanup.message
+        }
         engine.onCloudChange = { [weak self] change in
             guard let self else { return }
             if let settings = change.settings {
@@ -155,6 +163,10 @@ import SwiftUI
             guard accountEpoch == epoch else { return }
             let cachedID = defaults.string(forKey: "cacheUserID")
             if cachedID != identity.id.uuidString {
+                if !defaults.bool(forKey: "cloudMigrationCompleted") {
+                    legacyEntries = try migrationArchive.read()
+                    legacySpending = try migrationArchive.readSpending()
+                }
                 try engine.resetAccount()
                 try spending.clearAccount()
                 defaults.set(identity.id.uuidString, forKey: "cacheUserID")
@@ -208,7 +220,7 @@ import SwiftUI
             defaults.set(id.uuidString, forKey: "cloudImportID")
         }
         // Stable IDs make migration safe to repeat after a lost response.
-        try await api.importMeals(legacyEntries, spending: spending.ledger, importID: id)
+        try await api.importMeals(legacyEntries, spending: legacySpending, importID: id)
         defaults.set(true, forKey: "cloudMigrationCompleted")
         legacyEntries = []
         try cleanupMigrationArchive()
@@ -229,10 +241,10 @@ import SwiftUI
         microphoneTask = nil
         recording = false
         startingRecording = false
-        recorder.cleanup()
+        var failed = false
+        do { try recorder.cleanup() } catch { failed = true }
         showTextInput = false
         engine.stopLocal()
-        var failed = false
         do { try await session.signOut(keepPending: true) } catch { failed = true }
         do { try engine.resetAccount() } catch { failed = true }
         do { try spending.clearAccount() } catch { failed = true }
@@ -297,9 +309,19 @@ import SwiftUI
         reportedGlobalIssue = engine.globalIssue
         if stoppedForTranscription, let id = snapshot.composer.entryID, !engine.isBusy(id) {
             stoppedForTranscription = false
-            recorder.cleanup()
+            cleanupRecording()
             audioLevel = 0
             if engine.issues[id] == nil || engine.hasPendingSave(id) { showTextInput = true }
+        }
+    }
+    @discardableResult private func cleanupRecording() -> Bool {
+        do {
+            try recorder.cleanup()
+            return true
+        } catch {
+            composerError = TrackerError.localCleanup.message
+            errorPulse += 1
+            return false
         }
     }
     func setComposer(_ text: String) {
@@ -348,7 +370,7 @@ import SwiftUI
             } catch {
                 self.startingRecording = false
                 self.recording = false
-                self.recorder.cleanup()
+                guard self.cleanupRecording() else { return }
                 if Task.isCancelled { return }
                 self.recordingFailed = true
                 if let audioError = error as? AudioRecorder.AudioError, audioError == .permission {
@@ -371,7 +393,7 @@ import SwiftUI
             try engine.transcribe(audio: audio, day: day)
         } catch {
             stoppedForTranscription = false
-            recorder.cleanup()
+            guard cleanupRecording() else { return }
             recordingFailed = true
             if (error as? AudioRecorder.AudioError) == .silent {
                 composerError = TrackerError.noSpeech.message
@@ -392,7 +414,7 @@ import SwiftUI
         recording = false
         if let id = snapshot.composer.entryID { engine.cancel(id) }
         stoppedForTranscription = false
-        recorder.cleanup()
+        cleanupRecording()
         audioLevel = 0
     }
     func saveSettings(key: String, config: AIConfiguration) async throws {
@@ -421,8 +443,7 @@ import SwiftUI
         ["nutritionModel", "transcriptionModel", "speechLanguage"].forEach(
             defaults.removeObject(forKey:))
         configuration = AIConfiguration()
-        recorder.cleanup()
-        AudioRecorder.cleanOrphans()
+        do { try recorder.cleanup() } catch { failed = true }
         composerError = nil
         recordingFailed = false
         microphoneDenied = false

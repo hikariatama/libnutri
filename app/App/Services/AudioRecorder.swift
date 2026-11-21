@@ -1,9 +1,11 @@
 import AVFoundation
 import Foundation
+import NutritionCore
 
 @MainActor final class AudioRecorder: NSObject, AVAudioRecorderDelegate {
     private var recorder: AVAudioRecorder?
     private var fileURL: URL?
+    private let files = RecordingFiles(directory: AudioRecorder.directory)
     private var hasAudibleSamples = false
     private var meterTask: Task<Void, Never>?
     private var interruptionObserver: NSObjectProtocol?
@@ -13,8 +15,10 @@ import Foundation
         FileManager.default.temporaryDirectory.appendingPathComponent(
             "NutritionTrackerAudio", isDirectory: true)
     }
-    static func cleanOrphans() { try? FileManager.default.removeItem(at: directory) }
+    static func cleanOrphans() throws { try RecordingFiles(directory: directory).cleanup() }
     func start() async throws {
+        // Never overwrite the only remembered path while prior cleanup is unresolved.
+        try cleanup()
         let allowed = await AVAudioApplication.requestRecordPermission()
         guard allowed else { throw AudioError.permission }
         try Task.checkCancellation()
@@ -56,7 +60,7 @@ import Foundation
                 }
             }
         } catch {
-            cleanup()
+            try cleanup()
             throw error
         }
     }
@@ -69,22 +73,24 @@ import Foundation
         meterTask = nil
         try? AVAudioSession.sharedInstance().setActive(false)
         guard hasAudibleSamples else {
-            cleanup()
+            try cleanup()
             throw AudioError.silent
         }
         do {
-            let data = try Data(contentsOf: url)
+            let data = try files.readAndRemove(url)
+            fileURL = nil
             guard data.count > 44 else {
-                cleanup()
+                try cleanup()
                 throw AudioError.silent
             }
+            try cleanup()
             return data
         } catch {
-            cleanup()
+            try cleanup()
             throw error
         }
     }
-    func cleanup() {
+    func cleanup() throws {
         recorder?.delegate = nil
         recorder?.stop()
         recorder = nil
@@ -94,10 +100,12 @@ import Foundation
             NotificationCenter.default.removeObserver(interruptionObserver)
         }
         interruptionObserver = nil
-        if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
+        defer {
+            try? AVAudioSession.sharedInstance().setActive(false)
+            onLevel?(0)
+        }
+        try files.cleanup()
         fileURL = nil
-        try? AVAudioSession.sharedInstance().setActive(false)
-        onLevel?(0)
     }
     nonisolated func audioRecorderDidFinishRecording(
         _ recorder: AVAudioRecorder, successfully flag: Bool

@@ -62,16 +62,21 @@ export function day(value: unknown): { key: string; timeZoneID: string } {
   const v = value as Entry['day'];
   if (
     !v ||
+    typeof v !== 'object' ||
+    Array.isArray(v) ||
+    typeof v.key !== 'string' ||
     !/^\d{4}-\d{2}-\d{2}$/.test(v.key) ||
     new Date(v.key + 'T12:00:00Z').toISOString().slice(0, 10) !== v.key
   )
     throw new Fault('invalid_day');
   try {
+    if (typeof v.timeZoneID !== 'string' || !v.timeZoneID.trim())
+      throw new Fault('invalid_timezone');
     new Intl.DateTimeFormat('en', { timeZone: v.timeZoneID }).format();
   } catch {
     throw new Fault('invalid_timezone');
   }
-  return v;
+  return { key: v.key, timeZoneID: v.timeZoneID };
 }
 export function uuid(value: unknown): string {
   if (typeof value !== 'string' || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value))
@@ -254,20 +259,32 @@ export class Store {
       return e;
     });
   }
-  draft(id: string, text: string) {
-    const e = this.get(id);
-    if (e.activeOperationID) throw new Fault('operation_in_progress', 409);
-    if (text.length > 10000) throw new Fault('input_too_long');
-    e.draftInput = text;
-    this.put(e);
-    return e;
+  draft(id: string, text: string, expectedVersion: unknown) {
+    return this.transaction(() => {
+      const e = this.get(id);
+      if (e.version !== expectedVersion) throw new Fault('version_conflict', 409);
+      if (e.activeOperationID) throw new Fault('operation_in_progress', 409);
+      if (text.length > 10000) throw new Fault('input_too_long');
+      e.draftInput = text;
+      e.version++;
+      e.updatedAt = Date.now();
+      this.put(e);
+      return e;
+    });
   }
   remove(id: string, version: number) {
     id = uuid(id);
-    const e = this.get(id);
-    if (e.version !== version) throw new Fault('version_conflict', 409);
+    if (!Number.isSafeInteger(version) || version < 1) throw new Fault('version_conflict', 409);
     this.transaction(() => {
-      this.prepare("UPDATE entries SET deleted=1,data='{}' WHERE user_id=$user AND id=?").run(id);
+      const row = this.prepare('SELECT data,deleted FROM entries WHERE user_id=$user AND id=?').get(
+        id,
+      ) as { data: string; deleted: number } | undefined;
+      if (row?.deleted) return;
+      if (row && JSON.parse(row.data).version !== version) throw new Fault('version_conflict', 409);
+      // Reserve deletion even if a device's create has not arrived yet.
+      this.prepare(
+        "INSERT INTO entries VALUES ($user,?,'{}',1) ON CONFLICT(user_id,id) DO UPDATE SET deleted=1,data='{}'",
+      ).run(id);
       this.prepare('DELETE FROM operations WHERE user_id=$user AND entry_id=?').run(id);
       this.audit('delete', id);
     });
@@ -532,23 +549,36 @@ export class Store {
       startedAt: number;
     },
   ) {
+    if (!Array.isArray(entries)) throw new Fault('invalid_import');
     if (entries.length > 1000) throw new Fault('too_many_entries');
     uuid(key);
     return this.transaction(() => {
       if (this.prepare('SELECT 1 FROM imports WHERE user_id=$user AND id=?').get(key)) return;
       for (const raw of entries) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+          throw new Fault('invalid_import');
         const id = uuid(raw.id);
         if (this.prepare('SELECT 1 FROM entries WHERE user_id=$user AND id=?').get(id)) continue;
         const e: Entry = {
-          ...raw,
           id,
+          originalInput: raw.originalInput,
+          draftInput: raw.draftInput ?? null,
+          inputSource: raw.inputSource,
+          consumedAt: raw.consumedAt,
+          createdAt: raw.createdAt,
+          updatedAt: raw.updatedAt,
           day: day(raw.day),
-          nutrition: raw.nutrition ? nutrition(raw.nutrition) : null,
+          nutrition: raw.nutrition == null ? null : nutrition(raw.nutrition),
           activeOperationID: null,
           version: 1,
           phase: raw.nutrition ? 'ready' : 'interrupted',
         };
         if (
+          !['text', 'voice'].includes(e.inputSource) ||
+          !(
+            e.draftInput === null ||
+            (typeof e.draftInput === 'string' && e.draftInput.length <= 10000)
+          ) ||
           typeof e.originalInput !== 'string' ||
           e.originalInput.length > 10000 ||
           ![e.createdAt, e.updatedAt, e.consumedAt].every((x) => Number.isFinite(x) && x > 0)

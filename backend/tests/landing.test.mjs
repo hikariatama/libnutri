@@ -23,6 +23,7 @@ test('landing serves allowlisted files and leaves API clients on JSON', async ()
     assert.equal(api.status, 404);
 
     for (const [path, type] of [
+      ['/favicon.png', 'image/png'],
       ['/style.css', 'text/css'],
       ['/main.js', 'text/javascript'],
       ['/fonts/huninn-subset.woff2', 'font/woff2'],

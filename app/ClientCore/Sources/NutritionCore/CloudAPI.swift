@@ -206,7 +206,8 @@ public protocol MealAPI: Sendable {
     func retrySave(_ id: UUID) async throws -> OperationResponse
     func operation(_ id: UUID) async throws -> OperationResponse
     func cancel(_ id: UUID) async throws
-    func draft(_ id: UUID, text: String) async throws
+    func draft(_ entry: EntryRecord, text: String) async throws -> EntryRecord
+    func move(_ entry: EntryRecord, day: ConsumptionDay) async throws -> EntryRecord
     func delete(_ entry: EntryRecord) async throws
     func deleteAll() async throws
 }
@@ -323,10 +324,25 @@ public struct CloudAPI: MealAPI, Sendable {
         let _: Acknowledgement = try await request(
             "operations/\(id)/cancel", method: "POST", body: Empty())
     }
-    public func draft(_ id: UUID, text: String) async throws {
-        struct Body: Encodable { var text: String }
-        let _: EntryResponse = try await request(
-            "entries/\(id)/draft", method: "PATCH", body: Body(text: text))
+    public func draft(_ entry: EntryRecord, text: String) async throws -> EntryRecord {
+        struct Body: Encodable {
+            var text: String
+            var expectedVersion: Int
+        }
+        let response: EntryResponse = try await request(
+            "entries/\(entry.id)/draft", method: "PATCH",
+            body: Body(text: text, expectedVersion: entry.version))
+        return response.entry
+    }
+    public func move(_ entry: EntryRecord, day: ConsumptionDay) async throws -> EntryRecord {
+        struct Body: Encodable {
+            var day: ConsumptionDay
+            var expectedVersion: Int
+        }
+        let response: EntryResponse = try await request(
+            "entries/\(entry.id)", method: "PATCH",
+            body: Body(day: day, expectedVersion: entry.version))
+        return response.entry
     }
     public func delete(_ entry: EntryRecord) async throws {
         struct Body: Encodable { var expectedVersion: Int }
@@ -363,8 +379,40 @@ public struct CloudAPI: MealAPI, Sendable {
             var entries: [EntryRecord]
             var spending: SpendLedger
         }
+        // Stable IDs allow the whole archive to be retried after a lost response.
+        func batchID(_ batch: UInt64) -> UUID {
+            var bytes = importID.uuid
+            withUnsafeMutableBytes(of: &bytes) { buffer in
+                for i in 0..<8 {
+                    buffer[15 - i] ^= UInt8(truncatingIfNeeded: batch >> (i * 8))
+                }
+            }
+            return UUID(uuid: bytes)
+        }
+        var emptySpending = SpendLedger()
+        emptySpending.startedAt = spending.startedAt
+        for offset in stride(from: 0, to: entries.count, by: 500) {
+            let end = min(offset + 500, entries.count)
+            let _: Acknowledgement = try await request(
+                "import", method: "POST",
+                body: Body(
+                    id: batchID(UInt64(offset / 500 + 1)),
+                    entries: Array(entries[offset..<end]), spending: emptySpending))
+        }
+        let charges = spending.charges.values.sorted { $0.id < $1.id }
+        for offset in stride(from: 0, to: charges.count, by: 500) {
+            var batch = emptySpending
+            for charge in charges[offset..<min(offset + 500, charges.count)] {
+                batch.record(charge)
+            }
+            let _: Acknowledgement = try await request(
+                "import", method: "POST",
+                body: Body(
+                    id: batchID((1 << 47) | UInt64(offset / 500 + 1)),
+                    entries: [], spending: batch))
+        }
         let _: Acknowledgement = try await request(
-            "import", method: "POST", body: Body(id: importID, entries: entries, spending: spending)
+            "import", method: "POST", body: Body(id: importID, entries: [], spending: emptySpending)
         )
     }
 }

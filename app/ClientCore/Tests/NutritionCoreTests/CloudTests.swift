@@ -89,6 +89,9 @@ actor MealService: MealAPI {
         throw CancellationError()
     }
     var started = 0
+    var missing = false
+    var deletedCount = 0
+    func markMissing() { missing = true }
     var loseFirstResponse: Bool
     var responses: [UUID: OperationResponse] = [:]
     init(_ value: EntryRecord, loseFirstResponse: Bool = false) {
@@ -104,7 +107,10 @@ actor MealService: MealAPI {
         value = entry
         return value
     }
-    func entry(_ id: UUID) async throws -> EntryRecord { value }
+    func entry(_ id: UUID) async throws -> EntryRecord {
+        if missing { throw TrackerError.notFound }
+        return value
+    }
     func analyze(_ entry: EntryRecord, operationID: UUID, input: String) async throws
         -> OperationResponse
     {
@@ -142,8 +148,13 @@ actor MealService: MealAPI {
         return response
     }
     func cancel(_ id: UUID) async throws {}
-    func draft(_ id: UUID, text: String) async throws {}
-    func delete(_ entry: EntryRecord) async throws {}
+    func draft(_ entry: EntryRecord, text: String) async throws -> EntryRecord { value }
+    func move(_ entry: EntryRecord, day: ConsumptionDay) async throws -> EntryRecord {
+        value.day = day
+        value.version += 1
+        return value
+    }
+    func delete(_ entry: EntryRecord) async throws { deletedCount += 1 }
     func deleteAll() async throws {}
 }
 @Test @MainActor func failedReanalysisKeepsPriorNutritionAndDoubleTapDoesNotDuplicate() async throws
@@ -301,4 +312,83 @@ actor MealService: MealAPI {
     #expect(received)
     #expect(engine.globalIssue == nil)
     engine.stopSync()
+}
+
+private actor ImportTransport: HTTPTransport {
+    var payloads: [Data] = []
+    var failSecond = true
+    func send(_ request: URLRequest) async throws -> (Data, Int) {
+        if request.url!.path == "/oauth/token" {
+            return (
+                Data(#"{"access_token":"access","refresh_token":"refresh","expires_in":900}"#.utf8),
+                200
+            )
+        }
+        payloads.append(request.httpBody!)
+        if failSecond && payloads.count == 2 {
+            failSecond = false
+            throw TrackerError.connection
+        }
+        return (Data("{}".utf8), 200)
+    }
+}
+
+@Test func largeMigrationRetriesStableBatchesBeforeFinalSpendingAcknowledgement() async throws {
+    let transport = ImportTransport()
+    let session = CloudSession(vault: Vault(), transport: transport)
+    try await session.authorize(code: "test", verifier: "test")
+    let api = CloudAPI(session: session, transport: transport)
+    let entries = (0..<1001).map { _ in
+        EntryRecord(input: "meal", source: .text, day: ConsumptionDay(date: Date()))
+    }
+    let id = UUID()
+    do {
+        try await api.importMeals(entries, spending: SpendLedger(), importID: id)
+        Issue.record("Expected interrupted migration")
+    } catch {}
+    try await api.importMeals(entries, spending: SpendLedger(), importID: id)
+    let payloads = await transport.payloads
+    let bodies = try payloads.map {
+        try JSONSerialization.jsonObject(with: $0) as! [String: Any]
+    }
+    #expect(bodies.count == 6)
+    #expect(bodies[0]["id"] as? String == bodies[2]["id"] as? String)
+    #expect(bodies[1]["id"] as? String == bodies[3]["id"] as? String)
+    #expect((bodies[4]["entries"] as? [Any])?.count == 1)
+    #expect((bodies[5]["entries"] as? [Any])?.isEmpty == true)
+    #expect(bodies[5]["id"] as? String == id.uuidString)
+}
+
+@Test @MainActor func retryMovesAnUnfinishedMealToTheSelectedDay() async throws {
+    let memory = Memory()
+    var entry = EntryRecord(
+        input: "meal", source: .text,
+        day: ConsumptionDay(key: "2026-11-20", timeZoneID: "UTC"))
+    entry.phase = .failed
+    memory.value.entries = [entry]
+    memory.value.composer.entryID = entry.id
+    memory.value.composer.text = "meal"
+    let api = MealService(entry)
+    let engine = try MealEngine(persistence: memory, api: api)
+    let selected = ConsumptionDay(key: "2026-11-21", timeZoneID: "UTC")
+    try engine.submit(day: selected)
+    await engine.waitForIdle()
+    #expect(await api.value.day == selected)
+    #expect(engine.state.entries.first?.day == selected)
+}
+
+@Test @MainActor func deletingAMissingServerEntryClearsLocalComposerAfterReservation() async throws
+{
+    let memory = Memory()
+    let entry = EntryRecord(input: "meal", source: .text, day: ConsumptionDay(date: Date()))
+    memory.value.entries = [entry]
+    memory.value.composer.entryID = entry.id
+    memory.value.composer.text = "meal"
+    let api = MealService(entry)
+    await api.markMissing()
+    let engine = try MealEngine(persistence: memory, api: api)
+    try await engine.delete(entry.id)
+    #expect(engine.state.entries.isEmpty)
+    #expect(engine.state.composer.entryID == nil)
+    #expect(await api.deletedCount == 1)
 }

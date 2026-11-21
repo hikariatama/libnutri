@@ -17,7 +17,7 @@ export class RateLimit {
     readonly keys = 4096,
     private clock = Date.now,
   ) {}
-  take(key: string) {
+  private check(key: string) {
     const now = this.clock();
     let bucket = this.buckets.get(key);
     if (!bucket || bucket.until <= now) {
@@ -26,9 +26,22 @@ export class RateLimit {
         if (this.buckets.size >= this.keys) throw new Fault('rate_limited', 429);
       }
       bucket = { count: 0, until: now + this.interval };
-      this.buckets.set(key, bucket);
     }
-    if (++bucket.count > this.maximum) throw new Fault('rate_limited', 429);
+    if (bucket.count >= this.maximum) throw new Fault('rate_limited', 429);
+    return bucket;
+  }
+  take(key: string) {
+    const bucket = this.check(key);
+    bucket.count++;
+    this.buckets.set(key, bucket);
+  }
+  // Each budget is distinct. No await or callback may separate checking from commit.
+  static takeAll(requests: [RateLimit, string][]) {
+    const reservations = requests.map(([limit, key]) => ({ limit, key, bucket: limit.check(key) }));
+    for (const { limit, key, bucket } of reservations) {
+      bucket.count++;
+      limit.buckets.set(key, bucket);
+    }
   }
 }
 
@@ -72,12 +85,18 @@ export class AuthenticationAdmission {
     this.global = new RateLimit(perMinute);
   }
   take(source: string) {
-    this.global.take('all');
-    this.sources.take(source);
     if ((this.active.get(source) || 0) >= this.perSource) throw new Fault('rate_limited', 429);
+    if (!this.capacity.available()) throw new Fault('rate_limited', 429);
+    RateLimit.takeAll([
+      [this.sources, source],
+      [this.global, 'all'],
+    ]);
     const release = this.capacity.take();
     this.active.set(source, (this.active.get(source) || 0) + 1);
+    let released = false;
     return () => {
+      if (released) return;
+      released = true;
       release();
       const remaining = this.active.get(source)! - 1;
       if (remaining) this.active.set(source, remaining);

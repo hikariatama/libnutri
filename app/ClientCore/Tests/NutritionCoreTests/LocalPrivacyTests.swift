@@ -133,3 +133,47 @@ private struct UnwritableLogoutState: LogoutState {
     #expect(TrackerError.remote("storage_quota") == .storageQuota)
     #expect(TrackerError.remote("storage_unavailable") == .connection)
 }
+
+@Test func migrationArchivesPreserveMealsAndSpendingAndRejectCorruption() throws {
+    let directory = try privacyDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let archive = MigrationArchive(url: directory.appendingPathComponent("migration.json"))
+    let entry = EntryRecord(input: "meal", source: .text, day: ConsumptionDay(date: Date()))
+    var ledger = SpendLedger()
+    ledger.record(UsageCharge(id: "receipt", kind: .analysis, costUSD: Decimal(string: "0.0123")))
+    try archive.write([entry])
+    try archive.writeSpending(ledger)
+    #expect(try archive.read() == [entry])
+    #expect(try archive.readSpending() == ledger)
+    try Data("invalid archive".utf8).write(to: archive.url)
+    #expect(throws: (any Error).self) { try archive.read() }
+    #expect(try archive.readSpending() == ledger)
+    try archive.remove()
+    #expect(!FileManager.default.fileExists(atPath: archive.url.path))
+    #expect(!FileManager.default.fileExists(atPath: archive.spendingURL.path))
+}
+
+@Test func migrationArchivesKeepExactDatesAndReadMillisecondArchives() throws {
+    let directory = try privacyDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let archive = MigrationArchive(url: directory.appendingPathComponent("migration.json"))
+    let day = ConsumptionDay(key: "2026-12-02", timeZoneID: "UTC")
+    let entries = (0..<1000).map { index in
+        EntryRecord(
+            input: "meal \(index)", source: .text, day: day,
+            date: Date(timeIntervalSinceReferenceDate: 816_000_000 + Double(index) * 0.0017))
+    }
+    try archive.write(entries)
+    #expect(try archive.read() == entries)
+
+    let legacy = EntryRecord(
+        input: "legacy meal", source: .text, day: day,
+        date: Date(timeIntervalSince1970: 1_764_633_600.25))
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .millisecondsSince1970
+    try encoder.encode([legacy]).write(to: archive.url)
+    let read = try #require(try archive.read().first)
+    #expect(read.originalInput == legacy.originalInput)
+    #expect(abs(read.createdAt.timeIntervalSince(legacy.createdAt)) < 0.000_001)
+    #expect(abs(read.consumedAt.timeIntervalSince(legacy.consumedAt)) < 0.000_001)
+}

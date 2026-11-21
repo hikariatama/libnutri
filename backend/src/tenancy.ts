@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { storageGuards } from './storage.js';
+import { inspectRollbackArchive, restoreRollbackTimestamps } from './rollback.js';
 
 const definitions: Record<string, string> = {
   entries: 'id TEXT NOT NULL,data TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0',
@@ -13,6 +14,7 @@ const definitions: Record<string, string> = {
   audit: 'id TEXT NOT NULL,action TEXT,entry_id TEXT,created INTEGER NOT NULL',
 };
 export function initializeDatabase(db: DatabaseSync, key: Buffer, ownerId?: string) {
+  inspectRollbackArchive(db);
   const version = (db.prepare('PRAGMA user_version').get() as { user_version: number })
     .user_version;
   if (version > 3) throw Error('Unsupported database schema version');
@@ -32,6 +34,7 @@ export function initializeDatabase(db: DatabaseSync, key: Buffer, ownerId?: stri
     throw Error('Invalid legacy owner UUID');
   db.exec('BEGIN IMMEDIATE');
   try {
+    const rollback = inspectRollbackArchive(db);
     if (legacy)
       for (const name of Object.keys(definitions))
         db.exec(`ALTER TABLE ${name} RENAME TO legacy_${name}`);
@@ -69,6 +72,7 @@ export function initializeDatabase(db: DatabaseSync, key: Buffer, ownerId?: stri
       db.exec('ALTER TABLE cancelled_operations ADD COLUMN created INTEGER NOT NULL DEFAULT 0');
       db.prepare('UPDATE cancelled_operations SET created=?').run(Date.now());
     }
+    restoreRollbackTimestamps(db, rollback);
     storageGuards(db);
     db.exec(`CREATE INDEX IF NOT EXISTS operations_tenant_entry ON operations(user_id,entry_id);
       CREATE INDEX IF NOT EXISTS audit_tenant_created ON audit(user_id,created);

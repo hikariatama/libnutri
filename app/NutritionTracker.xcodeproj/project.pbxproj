@@ -22,6 +22,7 @@
 		ACEC98A0AE7C3166333B3239 /* OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = B9840A1B16C58D33992FE43C /* OFL.txt */; };
 		B18835BCB46C674E6EABAC36 /* TodayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E9C20A5B59E6A97E00591D5 /* TodayView.swift */; };
 		B7E506D290E7F40DB7CE2159 /* NutritionTrackerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B63A3023697D700E1A82AA3B /* NutritionTrackerApp.swift */; };
+		C088B61FCCD0B8AAF4CD5BEE /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = BA4C6736AEFB3DD5D85AD98E /* AppIcon.icon */; };
 		C85FD60C7A49436218358386 /* ModelEvaluationCases.json in Resources */ = {isa = PBXBuildFile; fileRef = AD6CA3689F8630DEE80B040F /* ModelEvaluationCases.json */; };
 		CB03703D8D95C0E8B9ECECB5 /* TextInputView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF956A95C37E46D20AED7718 /* TextInputView.swift */; };
 		DE7B7D20D791753E28834C7C /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B6CEDDB8E7598B6FAA250BC /* SettingsView.swift */; };
@@ -59,6 +60,7 @@
 		AD6CA3689F8630DEE80B040F /* ModelEvaluationCases.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = ModelEvaluationCases.json; sourceTree = "<group>"; };
 		B63A3023697D700E1A82AA3B /* NutritionTrackerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NutritionTrackerApp.swift; sourceTree = "<group>"; };
 		B9840A1B16C58D33992FE43C /* OFL.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = OFL.txt; sourceTree = "<group>"; };
+		BA4C6736AEFB3DD5D85AD98E /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		BE1A4F91BCBBB8F93D5E20BC /* NativeOAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeOAuth.swift; sourceTree = "<group>"; };
 		CF956A95C37E46D20AED7718 /* TextInputView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextInputView.swift; sourceTree = "<group>"; };
 		F7A7778041A35A7C6ECBF099 /* NutritionTracker.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = NutritionTracker.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -160,6 +162,7 @@
 		F63977453491AB850841DB91 /* Resources */ = {
 			isa = PBXGroup;
 			children = (
+				BA4C6736AEFB3DD5D85AD98E /* AppIcon.icon */,
 				9BE7502F77726E0B10BF52E0 /* Assets.xcassets */,
 				A918EAD67AF385A419E73AC7 /* Huninn-Regular.ttf */,
 				B9840A1B16C58D33992FE43C /* OFL.txt */,
@@ -268,6 +271,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C088B61FCCD0B8AAF4CD5BEE /* AppIcon.icon in Resources */,
 				242FE7347B0E2924AE6C8111 /* Assets.xcassets in Resources */,
 				4688B89D0BC0FAE81D5081ED /* Huninn-Regular.ttf in Resources */,
 				ACEC98A0AE7C3166333B3239 /* OFL.txt in Resources */,
